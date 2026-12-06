@@ -1,0 +1,586 @@
+# CAB-310: STOA Platform Alerting Rules
+# Prometheus alerting rules for STOA components
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: stoa-alerts
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: stoa-platform
+    prometheus: kube-prometheus-stack
+    release: kube-prometheus-stack
+  annotations:
+    gostoa.dev/created-by: cab-310
+spec:
+  groups:
+    # ============================================
+    # STOA Gateway (Rust) Alerts
+    # ============================================
+    # NOTE: Old stoa.mcp-gateway.rules removed — Python MCP Gateway decommissioned Feb 2026.
+    # All alerts now use Rust metric names (stoa_mcp_tools_calls_total, stoa_mcp_tool_duration_seconds).
+    - name: stoa.stoa-gateway.rules
+      rules:
+        - alert: StoaGatewayHighErrorRate
+          expr: |
+            (
+              sum(rate(stoa_mcp_tools_calls_total{status="error"}[5m]))
+              / sum(rate(stoa_mcp_tools_calls_total[5m]))
+            ) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+            component: stoa-gateway
+          annotations:
+            summary: "STOA Gateway high error rate"
+            description: "STOA Gateway tool error rate is {{ $value | humanizePercentage }} (threshold: 5%)"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#stoa-gateway-errors"
+
+        - alert: StoaGatewayHighLatency
+          expr: |
+            histogram_quantile(0.99,
+              sum(rate(stoa_mcp_tool_duration_seconds_bucket[5m])) by (le)
+            ) > 2
+          for: 5m
+          labels:
+            severity: warning
+            component: stoa-gateway
+          annotations:
+            summary: "STOA Gateway high latency"
+            description: "STOA Gateway P99 latency is {{ $value | humanizeDuration }} (threshold: 2s)"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#stoa-gateway-latency"
+
+        - alert: StoaGatewayDown
+          expr: |
+            up{job="stoa-gateway"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            component: stoa-gateway
+          annotations:
+            summary: "STOA Gateway is down"
+            description: "STOA Gateway has been down for more than 1 minute"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#stoa-gateway-down"
+
+        - alert: StoaGatewayOidcFailure
+          expr: |
+            sum(rate(stoa_mcp_tools_calls_total{status="error"}[5m])) > 0
+            and
+            sum(rate(stoa_mcp_tools_calls_total{status="success"}[5m])) == 0
+          for: 5m
+          labels:
+            severity: critical
+            component: stoa-gateway
+          annotations:
+            summary: "STOA Gateway OIDC authentication may be failing"
+            description: "STOA Gateway has errors but no successful tool calls — possible OIDC token failure"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#stoa-gateway-oidc"
+
+    # ============================================
+    # STOA Gateway resource / connection alerts
+    # ============================================
+    - name: stoa.stoa-gateway-resources.rules
+      rules:
+        - alert: StoaGatewayMemoryHigh
+          expr: |
+            gateway_memory_usage_bytes > 0.7 * gateway_memory_limit_bytes
+          for: 10m
+          labels:
+            severity: warning
+            component: stoa-gateway
+          annotations:
+            summary: "STOA Gateway memory above 70% of its limit"
+            description: "Gateway {{ $labels.pod }} RSS is above 70% of the configured limit for 10 minutes; backpressure starts at 80%."
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#stoa-gateway-memory"
+
+        - alert: StoaGatewayBackpressureRejections
+          expr: |
+            sum by (pod) (rate(gateway_backpressure_rejections_total[5m])) > 0
+          for: 2m
+          labels:
+            severity: critical
+            component: stoa-gateway
+          annotations:
+            summary: "STOA Gateway rejecting requests with 503 (memory backpressure)"
+            description: "Gateway {{ $labels.pod }} is rejecting {{ $value | humanize }} req/s with 503 because memory backpressure is active."
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#stoa-gateway-memory"
+
+        - alert: StoaGatewayConnectionsHigh
+          expr: |
+            (
+              gateway_http_connections_active > 0.8 * gateway_http_connections_max
+              and gateway_http_connections_max > 0
+            )
+            or gateway_process_open_fds > 8192
+          for: 10m
+          labels:
+            severity: warning
+            component: stoa-gateway
+          annotations:
+            summary: "STOA Gateway open connections high"
+            description: "Gateway {{ $labels.pod }} holds a high number of client connections or open sockets (value {{ $value }}) for 10 minutes."
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#stoa-gateway-connections"
+
+        - alert: StoaGatewayConnectionsRejected
+          expr: |
+            sum by (pod) (rate(gateway_http_connections_rejected_total[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            component: stoa-gateway
+          annotations:
+            summary: "STOA Gateway connection cap reached"
+            description: "Gateway {{ $labels.pod }} is closing new connections because the connection cap is reached."
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#stoa-gateway-connections"
+
+    # ============================================
+    # STOA Gateway mTLS Alerts (CAB-864)
+    # ============================================
+    - name: stoa.stoa-gateway-mtls.rules
+      rules:
+        - alert: StoaMtlsHighFailureRate
+          expr: |
+            (
+              sum(rate(stoa_mtls_validations_total{result!="success"}[5m]))
+              / sum(rate(stoa_mtls_validations_total[5m]))
+            ) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+            component: stoa-gateway
+          annotations:
+            summary: "mTLS validation failure rate high"
+            description: "mTLS certificate validation failure rate is {{ $value | humanizePercentage }} (threshold: 10%)"
+
+        - alert: StoaMtlsBindingMismatch
+          expr: |
+            sum(rate(stoa_mtls_binding_checks_total{result="mismatch"}[5m])) > 0
+          for: 1m
+          labels:
+            severity: critical
+            component: stoa-gateway
+          annotations:
+            summary: "RFC 8705 certificate-token binding mismatch detected"
+            description: "Certificate-token binding mismatches detected — possible token theft or replay attack"
+
+        - alert: StoaMtlsCertsExpiringSoon
+          expr: |
+            stoa_mtls_certs_expiring_soon > 10
+          for: 1h
+          labels:
+            severity: warning
+            component: stoa-gateway
+          annotations:
+            summary: "Many mTLS certificates expiring soon"
+            description: "{{ $value }} certificates will expire within 30 days — notify affected consumers"
+
+    # ============================================
+    # Control-Plane API Alerts
+    # ============================================
+    - name: stoa.control-plane-api.rules
+      rules:
+        - alert: ControlPlaneAPIHighErrorRate
+          expr: |
+            (
+              sum(rate(http_requests_total{job="control-plane-api", status=~"5.."}[5m]))
+              / sum(rate(http_requests_total{job="control-plane-api"}[5m]))
+            ) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+            component: control-plane-api
+          annotations:
+            summary: "Control-Plane API high error rate"
+            description: "Control-Plane API error rate is {{ $value | humanizePercentage }} (threshold: 5%)"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#control-plane-api-errors"
+
+        - alert: ControlPlaneAPIHighLatency
+          expr: |
+            histogram_quantile(0.95,
+              sum(rate(http_request_duration_seconds_bucket{job="control-plane-api"}[5m])) by (le)
+            ) > 2
+          for: 5m
+          labels:
+            severity: warning
+            component: control-plane-api
+          annotations:
+            summary: "Control-Plane API high latency"
+            description: "Control-Plane API P95 latency is {{ $value | humanizeDuration }} (threshold: 2s)"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#control-plane-api-latency"
+
+        - alert: ControlPlaneAPIDown
+          expr: |
+            up{job="control-plane-api"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            component: control-plane-api
+          annotations:
+            summary: "Control-Plane API is down"
+            description: "Control-Plane API has been down for more than 1 minute"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#control-plane-api-down"
+
+    # ============================================
+    # Database Alerts
+    # ============================================
+    - name: stoa.database.rules
+      rules:
+        - alert: DatabaseDown
+          expr: |
+            pg_up{job=~".*postgres.*|.*control-plane-db.*"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            component: database
+          annotations:
+            summary: "PostgreSQL database is down"
+            description: "PostgreSQL database {{ $labels.instance }} has been down for more than 1 minute"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#database-down"
+
+        - alert: DatabaseHighConnections
+          expr: |
+            pg_stat_activity_count{job=~".*postgres.*|.*control-plane-db.*"}
+            / pg_settings_max_connections{job=~".*postgres.*|.*control-plane-db.*"} > 0.8
+          for: 5m
+          labels:
+            severity: warning
+            component: database
+          annotations:
+            summary: "PostgreSQL high connection usage"
+            description: "PostgreSQL {{ $labels.instance }} connection usage is {{ $value | humanizePercentage }}"
+
+        - alert: DatabaseSlowQueries
+          expr: |
+            rate(pg_stat_statements_seconds_total{job=~".*postgres.*"}[5m]) > 1
+          for: 10m
+          labels:
+            severity: warning
+            component: database
+          annotations:
+            summary: "PostgreSQL slow queries detected"
+            description: "PostgreSQL {{ $labels.instance }} has slow queries averaging {{ $value | humanizeDuration }}"
+
+    # ============================================
+    # Kubernetes Pod Alerts
+    # ============================================
+    - name: stoa.kubernetes.rules
+      rules:
+        - alert: PodNotReady
+          expr: |
+            kube_pod_status_ready{namespace=~"stoa-system|team-alpha|team-beta", condition="true"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            component: kubernetes
+          annotations:
+            summary: "Pod {{ $labels.pod }} not ready"
+            description: "Pod {{ $labels.namespace }}/{{ $labels.pod }} has been not ready for more than 5 minutes"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#pod-not-ready"
+
+        - alert: PodCrashLooping
+          expr: |
+            rate(kube_pod_container_status_restarts_total{namespace=~"stoa-system|team-alpha|team-beta"}[15m]) * 60 * 15 > 3
+          for: 5m
+          labels:
+            severity: critical
+            component: kubernetes
+          annotations:
+            summary: "Pod {{ $labels.pod }} is crash looping"
+            description: "Pod {{ $labels.namespace }}/{{ $labels.pod }} has restarted {{ $value | humanize }} times in the last 15 minutes"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#pod-crash-loop"
+
+        - alert: PodHighMemory
+          expr: |
+            container_memory_usage_bytes{namespace=~"stoa-system|team-alpha|team-beta", container!=""}
+            / container_spec_memory_limit_bytes{namespace=~"stoa-system|team-alpha|team-beta", container!=""} > 0.9
+          for: 5m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "Pod {{ $labels.pod }} high memory usage"
+            description: "Pod {{ $labels.namespace }}/{{ $labels.pod }} memory usage is {{ $value | humanizePercentage }}"
+
+        - alert: PodHighCPU
+          expr: |
+            sum(rate(container_cpu_usage_seconds_total{namespace=~"stoa-system|team-alpha|team-beta", container!=""}[5m])) by (namespace, pod)
+            / sum(container_spec_cpu_quota{namespace=~"stoa-system|team-alpha|team-beta", container!=""} / container_spec_cpu_period{namespace=~"stoa-system|team-alpha|team-beta", container!=""}) by (namespace, pod) > 0.9
+          for: 5m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "Pod {{ $labels.pod }} high CPU usage"
+            description: "Pod {{ $labels.namespace }}/{{ $labels.pod }} CPU usage is {{ $value | humanizePercentage }}"
+
+    # ============================================
+    # Disk Space Alerts
+    # ============================================
+    - name: stoa.disk.rules
+      rules:
+        - alert: DiskSpaceHigh
+          expr: |
+            (
+              node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}
+              / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}
+            ) < 0.2
+          for: 5m
+          labels:
+            severity: warning
+            component: infrastructure
+          annotations:
+            summary: "Disk space low on {{ $labels.instance }}"
+            description: "Disk {{ $labels.mountpoint }} on {{ $labels.instance }} has only {{ $value | humanizePercentage }} free space"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#disk-space-low"
+
+        - alert: DiskSpaceCritical
+          expr: |
+            (
+              node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}
+              / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}
+            ) < 0.1
+          for: 5m
+          labels:
+            severity: critical
+            component: infrastructure
+          annotations:
+            summary: "Disk space critically low on {{ $labels.instance }}"
+            description: "Disk {{ $labels.mountpoint }} on {{ $labels.instance }} has only {{ $value | humanizePercentage }} free space"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#disk-space-critical"
+
+        - alert: PVCSpaceHigh
+          expr: |
+            kubelet_volume_stats_available_bytes{namespace=~"stoa-system|stoa-monitoring"}
+            / kubelet_volume_stats_capacity_bytes{namespace=~"stoa-system|stoa-monitoring"} < 0.2
+          for: 5m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "PVC {{ $labels.persistentvolumeclaim }} running low on space"
+            description: "PVC {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} has only {{ $value | humanizePercentage }} free space"
+
+    # ============================================
+    # Keycloak Alerts
+    # ============================================
+    - name: stoa.keycloak.rules
+      rules:
+        - alert: KeycloakDown
+          expr: |
+            up{job="keycloak"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            component: keycloak
+          annotations:
+            summary: "Keycloak is down"
+            description: "Keycloak authentication service has been down for more than 1 minute"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#keycloak-down"
+
+        - alert: KeycloakHighLoginFailures
+          expr: |
+            sum(rate(keycloak_login_error_total[5m]))
+            / sum(rate(keycloak_login_total[5m])) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+            component: keycloak
+          annotations:
+            summary: "Keycloak high login failure rate"
+            description: "Keycloak login failure rate is {{ $value | humanizePercentage }}"
+
+        - alert: KeycloakHighMemory
+          expr: |
+            jvm_memory_used_bytes{job="keycloak", area="heap"}
+            / jvm_memory_max_bytes{job="keycloak", area="heap"} > 0.8
+          for: 5m
+          labels:
+            severity: warning
+            component: keycloak
+          annotations:
+            summary: "Keycloak JVM heap usage high"
+            description: "Keycloak JVM heap usage is {{ $value | humanizePercentage }} (threshold: 80%)"
+
+        - alert: KeycloakSessionThreshold
+          expr: |
+            sum(keycloak_sessions_count{job="keycloak"}) > 500
+          for: 5m
+          labels:
+            severity: warning
+            component: keycloak
+          annotations:
+            summary: "Keycloak active sessions high"
+            description: "Keycloak has {{ $value }} active sessions (threshold: 500)"
+
+    # ============================================
+    # Redpanda/Kafka Alerts
+    # ============================================
+    - name: stoa.redpanda.rules
+      rules:
+        - alert: RedpandaDown
+          expr: |
+            up{job=~".*redpanda.*"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            component: redpanda
+          annotations:
+            summary: "Redpanda is down"
+            description: "Redpanda event streaming service has been down for more than 1 minute"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#redpanda-down"
+
+        - alert: RedpandaConsumerLag
+          expr: |
+            kafka_consumer_group_lag{topic=~"stoa.*"} > 10000
+          for: 5m
+          labels:
+            severity: warning
+            component: redpanda
+          annotations:
+            summary: "Redpanda consumer lag high"
+            description: "Consumer group {{ $labels.consumer_group }} lag on topic {{ $labels.topic }} is {{ $value }}"
+
+    # ============================================
+    # SLO/Error Budget Alerts
+    # ============================================
+    - name: stoa.slo.rules
+      rules:
+        - alert: ErrorBudgetLow
+          expr: |
+            slo:error_budget:remaining_ratio < 0.2
+          for: 5m
+          labels:
+            severity: warning
+            component: slo
+          annotations:
+            summary: "Error budget running low"
+            description: "Monthly error budget is at {{ $value | humanizePercentage }} remaining"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#error-budget-low"
+
+        - alert: ErrorBudgetExhausted
+          expr: |
+            slo:error_budget:remaining_ratio < 0.05
+          for: 5m
+          labels:
+            severity: critical
+            component: slo
+          annotations:
+            summary: "Error budget nearly exhausted"
+            description: "Monthly error budget is at {{ $value | humanizePercentage }} - freeze non-critical deployments"
+            runbook_url: "https://github.com/stoa-platform/stoa/blob/main/docs/runbooks/alerting-runbooks.md#error-budget-exhausted"
+
+        - alert: SLOAvailabilityBreach
+          expr: |
+            slo:api_availability:ratio < 0.999
+          for: 10m
+          labels:
+            severity: critical
+            component: slo
+          annotations:
+            summary: "SLO availability breach"
+            description: "Platform availability is {{ $value | humanizePercentage }} - below 99.9% SLO target"
+
+    # ============================================
+    # TLS Certificate Alerts (CAB-1305)
+    # ============================================
+    - name: stoa.tls-certificates.rules
+      rules:
+        - alert: TlsCertExpiring30d
+          expr: |
+            tls_cert_expiry_days > 0 and tls_cert_expiry_days < 30
+          for: 1h
+          labels:
+            severity: warning
+            component: tls
+          annotations:
+            summary: "TLS certificate expiring within 30 days"
+            description: "Certificate for {{ $labels.host }} expires in {{ $value }} days"
+
+        - alert: TlsCertExpiring14d
+          expr: |
+            tls_cert_expiry_days > 0 and tls_cert_expiry_days < 14
+          for: 1h
+          labels:
+            severity: warning
+            component: tls
+          annotations:
+            summary: "TLS certificate expiring within 14 days"
+            description: "Certificate for {{ $labels.host }} expires in {{ $value }} days — renew urgently"
+
+        - alert: TlsCertExpiring7d
+          expr: |
+            tls_cert_expiry_days > 0 and tls_cert_expiry_days < 7
+          for: 30m
+          labels:
+            severity: critical
+            component: tls
+          annotations:
+            summary: "TLS certificate expiring within 7 days"
+            description: "Certificate for {{ $labels.host }} expires in {{ $value }} days — IMMEDIATE ACTION REQUIRED"
+
+        - alert: TlsCertInvalid
+          expr: |
+            tls_cert_valid == 0
+          for: 5m
+          labels:
+            severity: critical
+            component: tls
+          annotations:
+            summary: "TLS certificate invalid or unreachable"
+            description: "Certificate for {{ $labels.host }} is expired or could not be retrieved"
+
+    # ============================================
+    # ArgoCD GitOps Drift Alerts (CAB-402)
+    # Correct metric: argocd_app_info (gauge, 0/1 per app)
+    # NOT argocd_app_sync_total (counter of completed operations)
+    # ============================================
+    - name: stoa.argocd.rules
+      rules:
+        - alert: ArgoCDAppOutOfSync
+          expr: |
+            count(argocd_app_info{sync_status!="Synced"}) > 0
+          for: 5m
+          labels:
+            severity: warning
+            component: argocd
+          annotations:
+            summary: "ArgoCD application(s) out of sync"
+            description: "{{ $value }} application(s) are not in sync with Git. Drift detected for more than 5 minutes."
+            runbook_url: "https://docs.gostoa.dev/runbooks/argocd-out-of-sync"
+
+        - alert: ArgoCDAppDegraded
+          expr: |
+            count(argocd_app_info{health_status="Degraded"}) > 0
+          for: 5m
+          labels:
+            severity: critical
+            component: argocd
+          annotations:
+            summary: "ArgoCD application(s) degraded"
+            description: "{{ $value }} application(s) health is Degraded — pods may not be running."
+            runbook_url: "https://docs.gostoa.dev/runbooks/argocd-out-of-sync"
+
+        - alert: ArgoCDSyncDurationHigh
+          expr: |
+            histogram_quantile(0.95,
+              sum(rate(argocd_app_sync_total[10m])) by (le)
+            ) > 300
+          for: 10m
+          labels:
+            severity: warning
+            component: argocd
+          annotations:
+            summary: "ArgoCD sync duration is high"
+            description: "ArgoCD P95 sync duration is {{ $value | humanizeDuration }} (threshold: 5 minutes). Check repo-server and cluster connectivity."
+            runbook_url: "https://docs.gostoa.dev/runbooks/argocd-out-of-sync"
+
+        - alert: ArgoCDRepoServerDown
+          expr: |
+            up{job="argocd-metrics"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            component: argocd
+          annotations:
+            summary: "ArgoCD metrics unreachable"
+            description: "ArgoCD application-controller metrics endpoint has been down for more than 1 minute. GitOps sync status is unknown."
+            runbook_url: "https://docs.gostoa.dev/runbooks/argocd-out-of-sync"

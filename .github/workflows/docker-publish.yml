@@ -1,0 +1,485 @@
+# =============================================================================
+# GitHub Actions: Publish Docker Images to GHCR
+# =============================================================================
+# Build multi-arch images and publish to GitHub Container Registry
+# Used by the Quick Start docker-compose setup
+#
+# Trigger modes:
+#   1. Published GitHub Release: builds matching component(s) from the
+#      release tag (component-v* or legacy v*). Draft releases do not start
+#      this workflow.
+#   2. Reusable workflow (workflow_call): builds only the requested components.
+#   3. Manual dispatch: builds selected services or all
+# =============================================================================
+
+name: Publish Docker Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      services:
+        description: 'Services to build (comma-separated, or "all")'
+        required: false
+        default: 'all'
+        type: string
+      candidate_only:
+        description: 'Validate run-scoped OCI indexes without promoting image tags (multiarch services only)'
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+# Read-only by default; jobs that push images declare packages: write.
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206
+
+jobs:
+  # ==========================================================================
+  # Determine which services to build
+  # ==========================================================================
+  setup:
+    if: ${{ github.repository == 'caboulicam/stoa-cab3004-ci-proof-20261206' && github.event_name == 'workflow_dispatch' && inputs.candidate_only == true }}
+    name: Setup Build Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_services: ${{ steps.set-matrix.outputs.has_services }}
+    steps:
+      - name: Set build matrix
+        id: set-matrix
+        env:
+          # Pass event data through env so tag names are not interpolated into the script.
+          SERVICES_INPUT: ${{ inputs.services }}
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          CANDIDATE_ONLY: &candidate-only ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_only == true }}
+        run: |
+          ALL_SERVICES='["control-plane-api","control-plane-ui","keycloak","portal","stoa-gateway"]'
+
+          if [ "$CANDIDATE_ONLY" = true ]; then
+            if [[ ",$SERVICES_INPUT," == *,keycloak,* ]]; then
+              echo '::error::candidate_only does not support Keycloak'
+              exit 1
+            fi
+            ALL_SERVICES=$(jq -c 'map(select(. != "keycloak"))' <<< "$ALL_SERVICES")
+          fi
+
+          if [ -n "${SERVICES_INPUT}" ] && [ "${SERVICES_INPUT}" != "all" ]; then
+            MATRIX=$(jq -cn --arg list "$SERVICES_INPUT" --argjson allowed "$ALL_SERVICES" '
+              $list | split(",") | if . - $allowed == []
+              then {service: unique} else error("Unknown service in services input") end
+            ')
+          elif [[ "$CANDIDATE_ONLY" != true && "$TAG" =~ ^(control-plane-api|control-plane-ui|portal|stoa-gateway)-v[0-9][^/]*$ ]]; then
+            # Component-scoped tag: extract service name
+            MATRIX=$(jq -cn --arg service "${BASH_REMATCH[1]}" '{service: [$service]}')
+          elif [ "${EVENT_NAME}" = "release" ]; then
+            # Keep the previous tag-push scope: only legacy v* tags (no slash)
+            # build all services. Other published tags (for example stoa-go-v*)
+            # must not publish container images.
+            if printf '%s\n' "${TAG}" | grep -qE '^v[^/]+$'; then
+              MATRIX="{\"service\":${ALL_SERVICES}}"
+            else
+              echo "Skipping container image publish for unsupported release tag"
+              MATRIX='{"service":[]}'
+            fi
+          else
+            # All services (manual dispatch "all", or empty)
+            MATRIX="{\"service\":${ALL_SERVICES}}"
+          fi
+
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          if [ "$(printf '%s\n' "${MATRIX}" | jq '.service | length')" -gt 0 ]; then
+            echo "has_services=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_services=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ==========================================================================
+  # Publish verified images
+  # ==========================================================================
+  build:
+    name: Build ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    needs: [setup, native-control-plane-api, native-control-plane-ui, native-portal, native-stoa-gateway]
+    if: ${{ always() && !cancelled() && needs.setup.result == 'success' && needs.setup.outputs.has_services == 'true' }}
+    # Release refs can overlap on aliases, so serialize promotion per package.
+    concurrency:
+      group: docker-publish-package-${{ github.repository }}-${{ matrix.service }}
+      # Keep overlapping releases queued instead of replacing the pending promotion.
+      queue: max
+      cancel-in-progress: false
+    env:
+      SERVICE: ${{ matrix.service }}
+      ARCH: amd64
+      CANDIDATE_ONLY: *candidate-only
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+
+    steps:
+      - name: Require both native candidates for this service
+        if: ${{ matrix.service != 'keycloak' }}
+        env:
+          CANDIDATE_RESULT: ${{ needs[format('native-{0}', matrix.service)].result }}
+        run: |
+          if [ "$CANDIDATE_RESULT" != success ]; then
+            echo '::error::Both native candidate jobs must succeed before publishing this service'
+            exit 1
+          fi
+
+      - &checkout
+        name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - &buildx
+        name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - &login
+        name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - &metadata
+        name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          # Use the release tag so image tags match the previous tag-push behavior.
+          GITHUB_REF: ${{ github.event.release.tag_name && format('refs/tags/{0}', github.event.release.tag_name) || github.ref }}
+        with:
+          images: ${{ env.IMAGE_PREFIX }}/${{ env.SERVICE }}
+          flavor: latest=false
+          tags: |
+            type=match,pattern=${{ env.SERVICE }}-v(.*),group=1,enable=${{ github.event_name == 'release' }}
+            type=semver,pattern={{version}},enable=${{ github.event_name == 'release' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name == 'release' }}
+            type=sha,prefix=sha-
+
+      - name: Stage project license and notice
+        if: ${{ matrix.service == 'keycloak' }}
+        run: python3 -B scripts/ci/release_legal.py --dest "$SERVICE"
+
+      - name: Resolve application version
+        id: app-version
+        if: ${{ matrix.service == 'keycloak' }}
+        env: &version-event
+          # Only a published-release tag may override the checked-out version
+          # file. workflow_dispatch and workflow_call leave TAG empty so a
+          # tag-shaped ref name cannot be mistaken for a release.
+          TAG: ${{ github.event.release.tag_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: python3 -B scripts/ci/release_app_version.py
+
+      - name: Build ${{ matrix.service }}
+        id: build
+        if: ${{ matrix.service == 'keycloak' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: &build-inputs
+          # Use repo root context for UI apps that depend on shared/
+          context: ${{ (env.SERVICE == 'portal' || env.SERVICE == 'control-plane-ui') && '.' || format('./{0}', env.SERVICE) }}
+          file: ./${{ env.SERVICE }}/Dockerfile
+          platforms: linux/${{ env.ARCH }}
+          push: false
+          load: true
+          # Native children are single executable manifests with separate attestations.
+          provenance: ${{ env.SERVICE != 'keycloak' && 'false' || '' }}
+          tags: ${{ env.SERVICE == 'keycloak' && steps.meta.outputs.tags || 'stoa-version-check:local' }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ env.SERVICE }}${{ env.SERVICE != 'keycloak' && format('-{0}', env.ARCH) || '' }}
+          cache-to: type=gha,mode=max,scope=${{ env.SERVICE }}${{ env.SERVICE != 'keycloak' && format('-{0}', env.ARCH) || '' }}
+          build-args: ${{ steps.app-version.outputs.build_args }}
+
+      - name: Verify image version
+        id: verify-version
+        if: ${{ matrix.service == 'keycloak' && steps.app-version.outputs.verify == 'true' }}
+        env:
+          APP_VERSION: ${{ steps.app-version.outputs.version }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: python3 -B scripts/ci/verify_image_version.py
+
+      - name: Read verified AMD64 digest
+        if: ${{ matrix.service != 'keycloak' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-${{ matrix.service }}-amd64
+          path: ${{ runner.temp }}/verified/amd64
+
+      - name: Read verified ARM64 digest
+        if: ${{ matrix.service != 'keycloak' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-${{ matrix.service }}-arm64
+          path: ${{ runner.temp }}/verified/arm64
+
+      - name: Set up Go for OCI index publication
+        if: ${{ matrix.service != 'keycloak' }}
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: stoa-go/go.mod
+          cache: false
+
+      - name: Install Crane
+        if: ${{ matrix.service != 'keycloak' }}
+        env:
+          GOBIN: ${{ runner.temp }}/crane-bin
+        run: |
+          go install github.com/google/go-containerregistry/cmd/crane@v0.20.7
+          printf '%s\n' "$GOBIN" >> "$GITHUB_PATH"
+
+      - name: Push ${{ matrix.service }}
+        id: push
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          PUBLISH_INDEX: ${{ matrix.service != 'keycloak' }}
+          CANDIDATE_REF: &candidate-index-ref ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}-index
+          CANDIDATE_DIGEST_DIR: ${{ runner.temp }}/verified
+        run: python3 -B scripts/ci/push_loaded_image.py
+
+      - name: Validate published image digest
+        id: image
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: python3 -B scripts/ci/publish_image_ref.py
+
+      - name: Sign image with Cosign (keyless)
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: cosign sign --yes "$IMAGE_REF"
+
+      - name: Generate SLSA provenance (attestation)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      # Keep the existing AMD64 index attachment for compatibility.
+      # Native jobs attest each platform's SBOM under its own manifest digest.
+      - name: Generate SBOM
+        env:
+          SYFT_PLATFORM: linux/amd64
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}@${{ steps.push.outputs.digest }}
+          format: spdx-json
+          output-file: sbom-${{ matrix.service }}.spdx.json
+          upload-artifact: false
+
+      - name: Attach SBOM to image
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          cosign attach sbom --sbom "sbom-${SERVICE}.spdx.json" "$IMAGE_REF"
+
+      - name: Sign SBOM attestation
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          cosign attest --yes --predicate "sbom-${SERVICE}.spdx.json" --type spdxjson "$IMAGE_REF"
+
+      - name: Output image info
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          CANDIDATE_REF: *candidate-index-ref
+        run: |
+          {
+            if [ "$CANDIDATE_ONLY" = true ]; then
+              printf '### %s Candidate Index Validated\n\n' "$SERVICE"
+              printf "**Candidate index:** \`%s\`\n**Digest reference:** \`%s\`\n" "$CANDIDATE_REF" "$IMAGE_REF"
+            else
+              printf '### %s Image Published\n\n' "$SERVICE"
+              printf "**Image:** \`%s\`\n**Tags:**\n" "$IMAGE_REF"
+              printf "\`\`\`\n%s\n\`\`\`\n" "$IMAGE_TAGS"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Each service has its own two-runner result. Digest artifacts are keyed
+  # by service and architecture so parallel jobs share no matrix outputs.
+  native-control-plane-api:
+    name: Verify control-plane-api (${{ matrix.arch }})
+    needs: setup
+    if: ${{ contains(fromJson(needs.setup.outputs.matrix).service, 'control-plane-api') }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      SERVICE: control-plane-api
+      ARCH: ${{ matrix.arch }}
+    permissions: &candidate-permissions
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy: &native-runners
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    # Keep the steps key and publisher command in the form recognized by the image-pinning guard.
+    steps:
+      &native-steps
+      - *checkout
+      - *buildx
+      - *metadata
+
+      - name: Stage project license and notice
+        run: python3 -B scripts/ci/release_legal.py --dest "$SERVICE"
+
+      - name: Resolve application version
+        id: app-version
+        env: *version-event
+        run: python3 -B scripts/ci/release_app_version.py
+
+      - name: Build and load native image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: *build-inputs
+
+      - name: Verify the exact loaded image on its native runner
+        id: verify-version
+        env:
+          VERIFY_PLATFORM: linux/${{ matrix.arch }}
+          APP_VERSION: ${{ steps.app-version.outputs.version }}
+          IMAGE_TAGS: stoa-version-check:local
+        run: python3 -B scripts/ci/verify_image_version.py
+
+      - *login
+
+      - name: Stage verified candidate
+        id: candidate
+        env:
+          STAGE_CANDIDATE: 'true'
+          CANDIDATE_REF: ${{ env.IMAGE_PREFIX }}/${{ env.SERVICE }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+          VERIFIED_IMAGE_ID: ${{ steps.verify-version.outputs.image_id }}
+        run: python3 -B scripts/ci/push_loaded_image.py
+
+      - name: Attest the native build
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_PREFIX }}/${{ env.SERVICE }}
+          subject-digest: ${{ steps.candidate.outputs.digest }}
+          push-to-registry: true
+
+      - name: Generate the native SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE_PREFIX }}/${{ env.SERVICE }}@${{ steps.candidate.outputs.digest }}
+          format: spdx-json
+          output-file: native.spdx.json
+          upload-artifact: false
+
+      - name: Install Cosign for native attestation
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Attest the native SBOM
+        env:
+          IMAGE_REF: ${{ env.IMAGE_PREFIX }}/${{ env.SERVICE }}@${{ steps.candidate.outputs.digest }}
+        run: cosign attest --yes --predicate native.spdx.json --type spdxjson "$IMAGE_REF"
+
+      - name: Write verified digest
+        env:
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/verified-digest"
+
+      - name: Export verified digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-${{ env.SERVICE }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/verified-digest
+          if-no-files-found: error
+          # A retried job replaces its own receipt within this workflow run.
+          overwrite: true
+
+  native-control-plane-ui:
+    name: Verify control-plane-ui (${{ matrix.arch }})
+    needs: setup
+    if: ${{ contains(fromJson(needs.setup.outputs.matrix).service, 'control-plane-ui') }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      SERVICE: control-plane-ui
+      ARCH: ${{ matrix.arch }}
+    permissions: *candidate-permissions
+    strategy: *native-runners
+    steps: *native-steps
+
+  native-portal:
+    name: Verify portal (${{ matrix.arch }})
+    needs: setup
+    if: ${{ contains(fromJson(needs.setup.outputs.matrix).service, 'portal') }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      SERVICE: portal
+      ARCH: ${{ matrix.arch }}
+    permissions: *candidate-permissions
+    strategy: *native-runners
+    steps: *native-steps
+
+  native-stoa-gateway:
+    name: Verify stoa-gateway (${{ matrix.arch }})
+    needs: setup
+    if: ${{ contains(fromJson(needs.setup.outputs.matrix).service, 'stoa-gateway') }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      SERVICE: stoa-gateway
+      ARCH: ${{ matrix.arch }}
+    permissions: *candidate-permissions
+    strategy: *native-runners
+    steps: *native-steps
+
+  # ==========================================================================
+  # Summary
+  # ==========================================================================
+  summary:
+    name: Build Summary
+    runs-on: ubuntu-latest
+    needs: [setup, build]
+    if: always()
+    steps:
+      - name: Generate summary
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          CANDIDATE_ONLY: *candidate-only
+        run: |
+          {
+            if [ "$CANDIDATE_ONLY" = true ]; then
+              echo "## Docker Image Candidate Build Summary"
+            else
+              echo "## Docker Images Build Summary"
+            fi
+            echo ""
+            echo "| Service | Status |"
+            echo "|---------|--------|"
+            echo "| Build matrix | $BUILD_RESULT |"
+            echo ""
+            echo "**Registry:** \`ghcr.io\`"
+            if [ "$CANDIDATE_ONLY" != true ]; then
+              echo ""
+              echo "### Quick Start Usage"
+              echo '```bash'
+              echo "cd deploy/docker-compose"
+              echo "docker compose up -d"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

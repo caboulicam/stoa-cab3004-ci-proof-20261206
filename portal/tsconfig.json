@@ -1,0 +1,19 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "useDefineForClassFields": true,
+    "lib": ["ES2020", "DOM", "DOM.Iterable"],
+    "allowImportingTsExtensions": true,
+    "jsx": "react-jsx",
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"],
+      "@stoa/shared/*": ["../shared/*"],
+      "@tanstack/react-query": ["node_modules/@tanstack/react-query"],
+      "react-i18next": ["node_modules/react-i18next"],
+      "react-markdown": ["node_modules/react-markdown"]
+    }
+  },
+  "include": ["src", "../shared"],
+  "references": [{ "path": "./tsconfig.node.json" }]
+}

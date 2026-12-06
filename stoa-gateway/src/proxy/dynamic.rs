@@ -1,0 +1,2066 @@
+//! Dynamic proxy handler for Control Plane managed API routes.
+//!
+//! Catch-all fallback: looks up the request path in RouteRegistry,
+//! proxies to the matched backend if found, returns 404 otherwise.
+
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{debug, error, instrument, warn};
+
+use rand::rngs::SmallRng;
+use rand::RngExt;
+use std::cell::RefCell;
+
+use crate::auth::jwt::{JwtError, JwtValidator, ValidatedToken};
+use crate::auth::middleware::AuthenticatedUser;
+use crate::proxy::credentials::{AuthType, BackendCredential};
+use crate::proxy::hop_detection;
+use crate::quota::{add_rate_limit_headers, quota_error_response, ContractQuotaKey};
+use crate::resilience::RetryConfig;
+use crate::routes::ApiRoute;
+use crate::state::AppState;
+
+use super::observe_only_guardrails;
+
+/// Resolve a BackendCredential into a (header_name, header_value) tuple.
+/// For OAuth2ClientCredentials, fetches/caches a token via the credential store.
+async fn resolve_credential_header(
+    state: &AppState,
+    route_id: &str,
+    credential: Option<&BackendCredential>,
+) -> Result<Option<(String, String)>, Box<Response>> {
+    let Some(cred) = credential else {
+        return Ok(None);
+    };
+    if cred.auth_type == AuthType::OAuth2ClientCredentials {
+        match state
+            .credential_store
+            .get_oauth2_token(route_id, get_proxy_client()?)
+            .await
+        {
+            Ok(token) => Ok(Some((
+                "Authorization".to_string(),
+                format!("Bearer {token}"),
+            ))),
+            Err(e) => {
+                warn!(
+                    route_id = %route_id,
+                    error = %e,
+                    "OAuth2 token fetch failed — skipping credential injection"
+                );
+                Ok(None)
+            }
+        }
+    } else {
+        Ok(Some((cred.header_name.clone(), cred.header_value.clone())))
+    }
+}
+
+thread_local! {
+    /// Thread-local fast PRNG for traceparent ID generation.
+    /// Avoids 2x `getrandom()` syscall per request (uuid::Uuid::new_v4).
+    static TRACE_RNG: RefCell<SmallRng> = RefCell::new(rand::make_rng());
+}
+
+use crate::routes::registry::UpstreamHttpVersion;
+
+/// Per-HTTP-version proxy clients (CAB-1832).
+///
+/// Three clients cover all upstream scenarios without per-upstream overhead:
+/// - H1: HTTP/1.1 only (legacy backends, avoids ALPN overhead)
+/// - Auto: ALPN negotiation (h2 if supported, h1 fallback)
+/// - H2: HTTP/2 prior knowledge (h2c, no TLS negotiation)
+struct ProxyClients {
+    h1: Result<reqwest::Client, reqwest::Error>,
+    auto_client: Result<reqwest::Client, reqwest::Error>,
+    h2: Result<reqwest::Client, reqwest::Error>,
+}
+
+static PROXY_CLIENTS: std::sync::OnceLock<ProxyClients> = std::sync::OnceLock::new();
+
+fn get_proxy_clients() -> &'static ProxyClients {
+    PROXY_CLIENTS.get_or_init(|| {
+        let base = || {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(5))
+                .pool_max_idle_per_host(256)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_keepalive(Duration::from_secs(60))
+                .tcp_nodelay(true)
+        };
+
+        ProxyClients {
+            h1: base().http1_only().build(),
+            auto_client: base().build(),
+            h2: base().http2_prior_knowledge().build(),
+        }
+    })
+}
+
+/// Select the appropriate reqwest client based on upstream HTTP version preference.
+fn get_proxy_client() -> Result<&'static reqwest::Client, Box<Response>> {
+    get_client_for_version(UpstreamHttpVersion::H1)
+}
+
+/// Select the appropriate reqwest client for a given HTTP version preference.
+fn get_client_for_version(
+    version: UpstreamHttpVersion,
+) -> Result<&'static reqwest::Client, Box<Response>> {
+    select_proxy_client(get_proxy_clients(), version)
+}
+
+fn select_proxy_client(
+    clients: &ProxyClients,
+    version: UpstreamHttpVersion,
+) -> Result<&reqwest::Client, Box<Response>> {
+    let client = match version {
+        UpstreamHttpVersion::H1 => &clients.h1,
+        UpstreamHttpVersion::Auto => &clients.auto_client,
+        UpstreamHttpVersion::H2 => &clients.h2,
+    };
+    // Keep initialization failures out of the response and preserve healthy clients.
+    client.as_ref().map_err(|_| {
+        error!("Failed to initialize proxy HTTP client");
+        Box::new((StatusCode::SERVICE_UNAVAILABLE, "Proxy service unavailable").into_response())
+    })
+}
+
+/// Record HTTP status on the current proxy span for all exit paths.
+fn record_proxy_status(code: u16) {
+    let span = tracing::Span::current();
+    span.record("http.status_code", code);
+    if code >= 500 {
+        span.record("otel.status_code", "ERROR");
+        span.record("otel.status_message", &format!("HTTP {code}") as &str);
+    } else if code >= 400 {
+        span.record("otel.status_code", "OK");
+    }
+}
+
+/// Dynamic proxy handler — catch-all fallback route.
+///
+/// 1. Look up request path in RouteRegistry (longest prefix match)
+/// 2. If found + activated: proxy to backend_url
+/// 3. If found but not activated: 503
+/// 4. If not found: 404
+#[instrument(name = "proxy.dynamic", skip(state, request), fields(
+    otel.kind = "client",
+    http.status_code = tracing::field::Empty,
+    otel.status_code = tracing::field::Empty,
+    otel.status_message = tracing::field::Empty,
+    auth_type = tracing::field::Empty,
+    upstream.rtt_ms = tracing::field::Empty,
+    upstream.cb_state = tracing::field::Empty,
+    upstream.pool_reuse = tracing::field::Empty,
+    upstream.active_conns = tracing::field::Empty,
+))]
+pub async fn dynamic_proxy(State(state): State<AppState>, mut request: Request<Body>) -> Response {
+    // Record inbound auth type on the span for observability (by_auth_type breakdown).
+    // Detection order: DPoP > Bearer > API key > mTLS > none.
+    // DPoP checked first because DPoP requests also carry Authorization: DPoP <token>.
+    let auth_header = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let has_api_key =
+        request.headers().contains_key("X-API-Key") || request.headers().contains_key("X-Api-Key");
+    let inbound_auth = if request.headers().contains_key("DPoP") {
+        "dpop"
+    } else if auth_header.starts_with("Bearer ") {
+        "bearer"
+    } else if auth_header.starts_with("Basic ") {
+        "basic"
+    } else if has_api_key {
+        "api_key"
+    } else if request
+        .extensions()
+        .get::<crate::auth::mtls::ClientCertInfo>()
+        .is_some()
+    {
+        "mtls"
+    } else {
+        "none"
+    };
+    tracing::Span::current().record("auth_type", inbound_auth);
+
+    // Own the decoded path before JWT enforcement mutably borrows the request.
+    let path = {
+        let raw_path = request.uri().path();
+        urlencoding::decode(raw_path)
+            .unwrap_or(std::borrow::Cow::Borrowed(raw_path))
+            .into_owned()
+    };
+    let method = request.method().clone();
+
+    // Find matching route (path is percent-decoded so spaces in API names match)
+    let published_rest = path.starts_with("/apis/");
+    let route = state.route_registry.find_by_path(&path);
+    let (route, bindings) = if published_rest
+        && route
+            .as_ref()
+            .is_some_and(|route| route.contract_key.is_some())
+    {
+        let bindings = state.contract_registry.bindings.read().await;
+        // Look up the route again in case a contract changed before we acquired the lock.
+        (state.route_registry.find_by_path(&path), Some(bindings))
+    } else {
+        (route, None)
+    };
+    let Some(route) = route else {
+        record_proxy_status(404);
+        return (StatusCode::NOT_FOUND, "No matching API route").into_response();
+    };
+
+    if !route.activated {
+        record_proxy_status(503);
+        return (StatusCode::SERVICE_UNAVAILABLE, "API not activated").into_response();
+    }
+
+    // Check method allowed (empty methods list = all methods allowed)
+    // Compare Method::as_str() directly — avoids method.to_string() allocation (CAB-1332)
+    if !route.methods.is_empty() && !route.methods.iter().any(|m| m == method.as_str()) {
+        record_proxy_status(405);
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Method not allowed for this API",
+        )
+            .into_response();
+    }
+
+    // A contract `jwt_validation` policy (from inboundAuth, or posted to
+    // /admin/policies for this route) fail-closes the REST proxy. Routes
+    // with no such policy stay unchanged. Classification `auth-jwt` is not
+    // this check — that list is advisory and log-only.
+    let contract_key = route.contract_key.as_deref();
+    let contract_quota = contract_key.filter(|_| published_rest).and_then(|key| {
+        state
+            .contract_registry
+            .consumer_quotas(key)
+            .map(|quotas| (key, quotas))
+    });
+    let requires_jwt = contract_quota.is_some() || published_route_requires_jwt(&state, &route);
+    let audience = contract_key
+        .filter(|_| requires_jwt)
+        .and_then(|key| state.contract_registry.rest_audience(key));
+    // JWT validation may fetch JWKS. Release the lock once the route and policy are captured.
+    drop(bindings);
+
+    if requires_jwt {
+        if let Err(response) =
+            require_published_route_jwt(&state, &route, audience.as_deref(), &mut request).await
+        {
+            record_proxy_status(response.status().as_u16());
+            return *response;
+        }
+    } else if contract_route_denies_by_default(&route) {
+        // Contract routes without caller authentication are deny-by-default.
+        // Opening them requires an explicit `public: true` on the contract.
+        warn!(
+            route_id = %route.id,
+            "Contract route has no caller authentication and is not public"
+        );
+        record_proxy_status(401);
+        return bearer_unauthorized(
+            "invalid_request",
+            "This route requires caller authentication (set inbound_auth on the contract, or public: true to allow anonymous access)",
+        );
+    }
+
+    let rate_limit = if let Some((contract, quotas)) = contract_quota {
+        let identity = request
+            .extensions()
+            .get::<AuthenticatedUser>()
+            .and_then(|user| {
+                let claims = &user.claims;
+                let consumer = claims.azp.as_deref()?;
+                let limit = *quotas.get(consumer)?;
+                Some((
+                    ContractQuotaKey {
+                        tenant: route.tenant_id.clone(),
+                        contract: contract.to_string(),
+                        issuer: claims.iss.clone(),
+                        consumer: consumer.to_string(),
+                    },
+                    limit,
+                ))
+            });
+        let Some((key, limit)) = identity else {
+            record_proxy_status(403);
+            return (
+                StatusCode::FORBIDDEN,
+                "Consumer is not allowed for this contract",
+            )
+                .into_response();
+        };
+        match state
+            .consumer_rate_limiter
+            .check_contract_rate_limit(key, limit)
+        {
+            Ok(info) => Some(info),
+            Err((error, info)) => {
+                record_proxy_status(429);
+                let mut response = quota_error_response(&error);
+                add_rate_limit_headers(&mut response, &info);
+                return response;
+            }
+        }
+    } else {
+        None
+    };
+    let mut response = proxy_route(state, request, route, path, method).await;
+    if let Some(info) = rate_limit {
+        add_rate_limit_headers(&mut response, &info);
+    }
+    response
+}
+
+async fn proxy_route(
+    state: AppState,
+    request: Request<Body>,
+    route: Arc<ApiRoute>,
+    path: String,
+    method: Method,
+) -> Response {
+    // A route-level backend credential is never forwarded for a caller without
+    // an identity. Identity here means an `AuthenticatedUser` set by the JWT
+    // check above (route with a `jwt_validation` policy) or by an upstream
+    // middleware. A bearer sent to a route without such a policy is not
+    // validated, so these routes refuse every call while a route credential is
+    // configured. Refuse before upstream selection so no load-balancer or
+    // circuit-breaker state is touched.
+    let has_identity = request
+        .extensions()
+        .get::<crate::auth::middleware::AuthenticatedUser>()
+        .is_some();
+    if !has_identity && state.credential_store.get(&route.id).is_some() {
+        warn!(
+            route_id = %route.id,
+            "Route credential not forwarded: caller has no identity"
+        );
+        record_proxy_status(401);
+        return bearer_unauthorized(
+            "invalid_request",
+            "This route requires caller authentication",
+        );
+    }
+
+    // Soft-mode classification enforcement (CAB-1299)
+    // If a route has a classification (from a UAC contract), log the enforcement
+    // decision but do NOT deny — this is observability-only until graduation.
+    if let (Some(classification), Some(ref enforcer)) =
+        (route.classification, &state.classification_enforcer)
+    {
+        let user_id = extract_user_id(request.extensions());
+        let ctx = crate::uac::enforcer::EnforcementContext::new(&route.tenant_id, &user_id);
+        let decision = enforcer.enforce(classification, &route.methods, &ctx);
+        if decision.is_allowed() {
+            debug!(
+                route_id = %route.id,
+                classification = %classification,
+                policy_version = ?decision.policy_version(),
+                "Classification enforcement: ALLOW (soft mode)"
+            );
+        } else {
+            warn!(
+                route_id = %route.id,
+                classification = %classification,
+                "Classification enforcement: DENY logged (soft mode — not blocking)"
+            );
+        }
+    }
+
+    // Resolve backend URL: if route has upstreams, use load balancer; otherwise use backend_url.
+    // LB selection checks per-upstream circuit breaker state for health. (CAB-1833)
+    let (selected_backend, lb_info) = if !route.upstreams.is_empty() {
+        let healthy: Vec<bool> = route
+            .upstreams
+            .iter()
+            .map(|u| !state.circuit_breakers.is_open(&u.url))
+            .collect();
+        let lb = crate::lb::create(route.load_balancer, &route.upstreams);
+        match lb.select(&healthy) {
+            Some(idx) => {
+                let upstream = &route.upstreams[idx];
+                crate::metrics::record_lb_selection(
+                    &route.load_balancer.to_string(),
+                    &upstream.url,
+                );
+                (upstream.url.clone(), Some((idx, lb)))
+            }
+            None => {
+                warn!(
+                    route_id = %route.id,
+                    route_name = %route.name,
+                    "All upstreams unhealthy (circuit breakers open)"
+                );
+                record_proxy_status(503);
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "All upstreams unavailable".to_string(),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        // Single-backend path: use per-route circuit breaker (CAB-362)
+        let cb = state.circuit_breakers.get_or_create(&route.id);
+        if !cb.allow_request() {
+            warn!(
+                route_id = %route.id,
+                route_name = %route.name,
+                "Circuit breaker open for upstream"
+            );
+            record_proxy_status(503);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Circuit breaker open for upstream: {}", route.name),
+            )
+                .into_response();
+        }
+        (route.backend_url.clone(), None)
+    };
+
+    // Track active connections for least_conn (CAB-1833)
+    if let Some((idx, ref lb)) = lb_info {
+        lb.report_start(idx);
+        crate::metrics::LB_UPSTREAM_ACTIVE
+            .with_label_values(&[&selected_backend])
+            .inc();
+    }
+
+    // Per-upstream circuit breaker for single-backend routes
+    let cb = if lb_info.is_none() {
+        Some(state.circuit_breakers.get_or_create(&route.id))
+    } else {
+        None
+    };
+
+    // Build target URL: replace path_prefix with backend (pre-allocated)
+    let remaining_path = path.strip_prefix(&route.path_prefix).unwrap_or("");
+    let backend = selected_backend.trim_end_matches('/');
+    let query = request.uri().query();
+    let capacity = backend.len() + remaining_path.len() + query.map_or(0, |q| 1 + q.len());
+    let mut target_url = String::with_capacity(capacity);
+    target_url.push_str(backend);
+    target_url.push_str(remaining_path);
+    if let Some(q) = query {
+        target_url.push('?');
+        target_url.push_str(q);
+    }
+
+    // SSRF protection: block requests to private/internal IP ranges (defense-in-depth).
+    // Skip for admin-registered routes (trusted_backend) — URLs are admin-managed (CAB-1893).
+    if !route.trusted_backend && is_blocked_url(&target_url) {
+        warn!(
+            route_id = %route.id,
+            target_url = %target_url,
+            "SSRF blocked: backend URL resolves to private/internal IP range"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            "Backend URL blocked: private/internal IP range",
+        )
+            .into_response();
+    }
+
+    debug!(
+        method = %method,
+        route_id = %route.id,
+        target_url = %target_url,
+        "Dynamic proxy: forwarding request"
+    );
+
+    // Per-consumer credential injection (CAB-1432) with BYOK fallback (CAB-1250 + CAB-1317)
+    // 1. Try consumer-specific credential (from JWT sub claim)
+    // 2. Fall back to route-level BYOK credential
+    //    (callers without an identity were refused before upstream selection)
+    let consumer_id = extract_user_id(request.extensions());
+    let consumer_cred = if has_identity {
+        state.consumer_credential_store.get(&route.id, &consumer_id)
+    } else {
+        None
+    };
+    let resolved_header = if let Some(ref cc) = consumer_cred {
+        Some((cc.header_name.clone(), cc.header_value.clone()))
+    } else {
+        let credential = if has_identity {
+            state.credential_store.get(&route.id)
+        } else {
+            None
+        };
+        match resolve_credential_header(&state, &route.id, credential.as_ref()).await {
+            Ok(header) => header,
+            Err(response) => {
+                record_proxy_status(response.status().as_u16());
+                return *response;
+            }
+        }
+    };
+
+    // CAB-1455 Phase 2: extract incoming W3C trace context (injected by
+    // trace_context_middleware) so we propagate the same trace_id to backends.
+    let trace_ctx = request
+        .extensions()
+        .get::<crate::trace_context::RequestTraceContext>()
+        .cloned();
+
+    let guardrails_cfg =
+        observe_only_guardrails::resolve_guardrails_config(&state, Some(&route.tenant_id));
+    let (request, guardrail_body) =
+        match observe_only_guardrails::buffer_json_request_for_observe_only(request).await {
+            Ok(result) => result,
+            Err(response) => {
+                record_proxy_status(response.status().as_u16());
+                return *response;
+            }
+        };
+    observe_only_guardrails::record_observe_only_guardrails(
+        "dynamic_proxy",
+        &guardrails_cfg,
+        &guardrail_body,
+        false,
+    );
+
+    // Save headers only if retry might be needed (idempotent methods with
+    // retryable responses). Deferred clone avoids HeaderMap copy on every
+    // request — only pays the cost when retry actually happens. (CAB-1332)
+    let save_headers_for_retry = is_idempotent(&method);
+    let saved_headers = if save_headers_for_retry {
+        Some(request.headers().clone())
+    } else {
+        None
+    };
+
+    let upstream_start = std::time::Instant::now();
+
+    // Pingora path: use shared connection pool when available (CAB-1849).
+    // Falls back to reqwest when pingora feature is disabled or pool is absent.
+    #[cfg(feature = "pingora")]
+    let mut response = if let Some(ref pool) = state.pingora_pool {
+        forward_request_pingora(
+            pool,
+            request,
+            &method,
+            &target_url,
+            resolved_header.as_ref(),
+            trace_ctx.as_ref(),
+        )
+        .await
+    } else {
+        forward_request(
+            request,
+            &method,
+            &target_url,
+            resolved_header.as_ref(),
+            trace_ctx.as_ref(),
+            route.upstream_http_version,
+        )
+        .await
+    };
+
+    #[cfg(not(feature = "pingora"))]
+    let mut response = forward_request(
+        request,
+        &method,
+        &target_url,
+        resolved_header.as_ref(),
+        trace_ctx.as_ref(),
+        route.upstream_http_version,
+    )
+    .await;
+
+    // Retry transient errors on idempotent methods (CAB-362)
+    if is_retryable_status(response.status()) {
+        if let Some(ref headers) = saved_headers {
+            let retry_config = RetryConfig {
+                max_attempts: 2,
+                initial_delay: Duration::from_millis(100),
+                max_delay: Duration::from_secs(1),
+                ..Default::default()
+            };
+            for attempt in 1..=retry_config.max_attempts {
+                let delay = retry_config.delay_for_attempt(attempt);
+                warn!(
+                    method = %method,
+                    route_id = %route.id,
+                    target_url = %target_url,
+                    attempt = attempt,
+                    status = response.status().as_u16(),
+                    "Retrying transient upstream error"
+                );
+                tokio::time::sleep(delay).await;
+                response = retry_forward(
+                    &method,
+                    &target_url,
+                    headers,
+                    resolved_header.as_ref(),
+                    trace_ctx.as_ref(),
+                )
+                .await;
+                if !is_retryable_status(response.status()) {
+                    break;
+                }
+            }
+        }
+    }
+
+    let upstream_duration = upstream_start.elapsed().as_secs_f64();
+
+    // Record upstream latency metric
+    crate::metrics::record_upstream_latency(
+        &route.name,
+        response.status().as_u16(),
+        upstream_duration,
+    );
+
+    // Record success/failure for circuit breaker (single-backend routes)
+    // or per-upstream circuit breaker (multi-upstream routes) (CAB-1833)
+    if let Some(ref cb) = cb {
+        if response.status().is_server_error() {
+            cb.record_failure();
+        } else {
+            cb.record_success();
+        }
+    } else {
+        // Multi-upstream: record on the selected upstream URL's circuit breaker
+        let upstream_cb = state.circuit_breakers.get_or_create(&selected_backend);
+        if response.status().is_server_error() {
+            upstream_cb.record_failure();
+        } else {
+            upstream_cb.record_success();
+        }
+    }
+
+    // Release active connection tracking for LB (CAB-1833)
+    if let Some((idx, ref lb)) = lb_info {
+        lb.report_done(idx);
+        crate::metrics::LB_UPSTREAM_ACTIVE
+            .with_label_values(&[&selected_backend])
+            .dec();
+    }
+
+    // Inject X-Stoa-Timing debug header with gateway/upstream timing
+    // and hop count from Via headers (CAB-1316 Phase 2).
+    // Short-circuit: only parse Via headers if the response actually contains them (CAB-1893).
+    let gw_ms = (upstream_duration * 1000.0) as u64;
+    let hops = if response.headers().contains_key("via") {
+        hop_detection::parse_via_headers(response.headers()).total_hops
+    } else {
+        0
+    };
+    let timing_value = format!("gw={gw_ms};hops={hops}");
+    if let Ok(hv) = HeaderValue::from_str(&timing_value) {
+        response.headers_mut().insert("x-stoa-timing", hv);
+    }
+
+    // Record upstream metrics on the proxy span for trace detail view
+    let span = tracing::Span::current();
+    let upstream_rtt_ms = upstream_duration * 1000.0;
+    span.record("upstream.rtt_ms", format!("{upstream_rtt_ms:.2}"));
+    let cb_state_str = if let Some(ref cb) = cb {
+        if cb.allow_request() {
+            "closed"
+        } else {
+            "open"
+        }
+    } else {
+        let upstream_cb = state.circuit_breakers.get_or_create(&selected_backend);
+        if upstream_cb.allow_request() {
+            "closed"
+        } else {
+            "open"
+        }
+    };
+    span.record("upstream.cb_state", cb_state_str);
+    // Connection reuse heuristic: if response has `connection: keep-alive` or
+    // no `connection: close`, the pool likely reused an existing connection.
+    let pool_reuse = !response
+        .headers()
+        .get("connection")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+    span.record(
+        "upstream.pool_reuse",
+        if pool_reuse { "true" } else { "false" },
+    );
+    // Active in-flight connections from Prometheus gauge
+    let active = crate::metrics::POOL_CONNECTIONS_ACTIVE
+        .with_label_values(&[&selected_backend])
+        .get() as u64;
+    span.record("upstream.active_conns", format!("{active}"));
+
+    // Record HTTP status on the proxy span for Tempo trace filtering
+    let status = response.status().as_u16();
+    record_proxy_status(status);
+    crate::metrics::record_proxy_request(&route.tenant_id, &route.name, method.as_str(), status);
+
+    response
+}
+
+/// Forward request via Pingora shared connection pool (CAB-1849).
+///
+/// Uses Pingora's cross-worker connection pool for upstream requests.
+/// Headers (hop-by-hop filtering, credential injection, traceparent, Via)
+/// are handled identically to the reqwest path for consistency.
+#[cfg(feature = "pingora")]
+#[instrument(name = "upstream.call", skip_all, fields(otel.kind = "client", http.method = %method, http.url = %target_url))]
+async fn forward_request_pingora(
+    pool: &std::sync::Arc<crate::proxy::pingora_pool::PingoraPool>,
+    request: Request<Body>,
+    method: &Method,
+    target_url: &str,
+    resolved_header: Option<&(String, String)>,
+    trace_ctx: Option<&crate::trace_context::RequestTraceContext>,
+) -> Response {
+    let mut headers = HeaderMap::new();
+
+    // Copy request headers, excluding hop-by-hop
+    for (name, value) in request.headers().iter() {
+        if !is_hop_by_hop(name.as_str()) {
+            headers.insert(name.clone(), value.clone());
+        }
+    }
+
+    // Inject W3C traceparent for distributed tracing propagation
+    if crate::telemetry::is_otel_active() {
+        use opentelemetry::propagation::TextMapPropagator;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+        let cx = tracing::Span::current().context();
+        let propagator = TraceContextPropagator::new();
+        let mut inject_map = std::collections::HashMap::new();
+        propagator.inject_context(&cx, &mut inject_map);
+        for (key, value) in inject_map {
+            if let (Ok(n), Ok(v)) = (
+                axum::http::header::HeaderName::from_bytes(key.as_bytes()),
+                HeaderValue::from_str(&value),
+            ) {
+                headers.insert(n, v);
+            }
+        }
+    } else if let Some(ctx) = trace_ctx {
+        let traceparent = TRACE_RNG.with(|rng| {
+            let mut rng = rng.borrow_mut();
+            let mut span_bytes = [0u8; 8];
+            rng.fill(&mut span_bytes);
+            let mut buf = String::with_capacity(55);
+            buf.push_str("00-");
+            buf.push_str(&ctx.trace_id);
+            buf.push('-');
+            hex_encode_into(&span_bytes, &mut buf);
+            buf.push_str("-01");
+            buf
+        });
+        if let Ok(v) = HeaderValue::from_str(&traceparent) {
+            headers.insert("traceparent", v);
+        }
+    } else {
+        let traceparent = TRACE_RNG.with(|rng| {
+            let mut rng = rng.borrow_mut();
+            let mut bytes = [0u8; 24];
+            rng.fill(&mut bytes);
+            let mut buf = String::with_capacity(55);
+            buf.push_str("00-");
+            hex_encode_into(&bytes[..16], &mut buf);
+            buf.push('-');
+            hex_encode_into(&bytes[16..], &mut buf);
+            buf.push_str("-01");
+            buf
+        });
+        if let Ok(v) = HeaderValue::from_str(&traceparent) {
+            headers.insert("traceparent", v);
+        }
+    }
+
+    // Inject Via header for hop detection (CAB-1316 Phase 2)
+    if let Ok(v) = HeaderValue::from_str(hop_detection::build_via_value()) {
+        headers.insert("via", v);
+    }
+
+    // BYOK: inject resolved credential header (CAB-1250 + CAB-1317)
+    if let Some((name, value)) = resolved_header {
+        if let (Ok(n), Ok(v)) = (
+            axum::http::header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.insert(n, v);
+        }
+    }
+
+    // Tag request as coming through Pingora pool
+    headers.insert("x-stoa-pool", HeaderValue::from_static("pingora"));
+
+    // Extract body for POST/PUT/PATCH
+    let body = if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+        match axum::body::to_bytes(request.into_body(), 10 * 1024 * 1024).await {
+            Ok(b) if !b.is_empty() => Some(b),
+            Ok(_) => None,
+            Err(e) => {
+                error!(error = %e, "Pingora: failed to read request body");
+                return (StatusCode::BAD_REQUEST, "Failed to read request body").into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    pool.send_request(target_url.to_string(), method.clone(), headers, body)
+        .await
+}
+
+/// Forward request to the backend, reusing the webMethods proxy pattern.
+///
+/// When a resolved header tuple is provided, it is injected into the
+/// outgoing request (BYOK credential proxy — CAB-1250, OAuth2 — CAB-1317).
+#[instrument(name = "upstream.call", skip_all, fields(otel.kind = "client", http.method = %method, http.url = %target_url))]
+async fn forward_request(
+    request: Request<Body>,
+    method: &Method,
+    target_url: &str,
+    resolved_header: Option<&(String, String)>,
+    trace_ctx: Option<&crate::trace_context::RequestTraceContext>,
+    http_version: UpstreamHttpVersion,
+) -> Response {
+    let client = match get_client_for_version(http_version) {
+        Ok(client) => client,
+        Err(response) => return *response,
+    };
+    let headers = request.headers().clone();
+
+    // Build the proxied request
+    let mut req_builder = match *method {
+        Method::GET => client.get(target_url),
+        Method::POST => client.post(target_url),
+        Method::PUT => client.put(target_url),
+        Method::DELETE => client.delete(target_url),
+        Method::PATCH => client.patch(target_url),
+        Method::HEAD => client.head(target_url),
+        Method::OPTIONS => client.request(Method::OPTIONS, target_url),
+        _ => {
+            warn!(method = %method, "Unsupported HTTP method in dynamic proxy");
+            return (StatusCode::METHOD_NOT_ALLOWED, "Method not allowed").into_response();
+        }
+    };
+
+    // Copy headers, leaving traceparent to inject_traceparent.
+    req_builder = copy_headers(req_builder, &headers);
+
+    // Inject W3C traceparent header for distributed tracing propagation.
+    // This allows downstream services (Control-Plane API, backends) to
+    // correlate their spans with the gateway's trace.
+    req_builder = inject_traceparent(req_builder, trace_ctx);
+
+    // Inject RFC 9110 §7.6.3 Via header for hop detection (CAB-1316 Phase 2)
+    req_builder = req_builder.header("Via", hop_detection::build_via_value());
+
+    // BYOK: inject resolved credential header (CAB-1250 + CAB-1317)
+    if let Some((name, value)) = resolved_header {
+        if let (Ok(header_name), Ok(header_value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            req_builder = req_builder.header(header_name, header_value);
+        }
+    }
+
+    // Forward body as a stream for methods that support it (zero-copy)
+    if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+        let body_stream = request.into_body().into_data_stream();
+        req_builder = req_builder.body(reqwest::Body::wrap_stream(body_stream));
+    }
+
+    // Send the request
+    match req_builder.send().await {
+        Ok(resp) => convert_response(resp),
+        Err(e) => {
+            error!(
+                error = %e,
+                target_url = %target_url,
+                "Failed to forward request to backend"
+            );
+
+            if e.is_timeout() {
+                (StatusCode::GATEWAY_TIMEOUT, "Gateway timeout").into_response()
+            } else if e.is_connect() {
+                (StatusCode::BAD_GATEWAY, "Failed to connect to upstream").into_response()
+            } else {
+                (StatusCode::BAD_GATEWAY, "Bad gateway").into_response()
+            }
+        }
+    }
+}
+
+/// Copy request headers except hop-by-hop headers and the injected traceparent.
+///
+/// reqwest 0.12 and axum 0.7 share the same `http` 1.0 types,
+/// so HeaderName/HeaderValue can be cloned directly (no conversion needed).
+fn copy_headers(
+    mut builder: reqwest::RequestBuilder,
+    headers: &HeaderMap<HeaderValue>,
+) -> reqwest::RequestBuilder {
+    for (name, value) in headers.iter() {
+        if name.as_str() != "traceparent" && !is_hop_by_hop(name.as_str()) {
+            builder = builder.header(name.clone(), value.clone());
+        }
+    }
+
+    builder
+}
+
+/// O(1) hop-by-hop header check. HeaderName::as_str() is already lowercase.
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+    )
+}
+
+/// Convert a reqwest response to an axum response (streaming, zero-copy).
+///
+/// reqwest 0.12 shares `http` 1.0 types with axum 0.7, so StatusCode
+/// and HeaderName/HeaderValue pass through without conversion.
+fn convert_response(resp: reqwest::Response) -> Response {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+
+    let mut response = Response::builder().status(status);
+
+    // Copy response headers (excluding hop-by-hop) — direct clone, same types
+    for (name, value) in headers.iter() {
+        if !is_hop_by_hop(name.as_str()) {
+            response = response.header(name.clone(), value.clone());
+        }
+    }
+
+    // Stream the response body (no buffering)
+    let body = Body::from_stream(resp.bytes_stream());
+
+    response
+        .body(body)
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response())
+}
+
+/// Check if an HTTP status code is retryable (transient upstream error).
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 502 | 503)
+}
+
+/// Check if an HTTP method is idempotent (safe to retry without side effects).
+fn is_idempotent(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::DELETE | Method::OPTIONS
+    )
+}
+
+/// Simple retry request for idempotent methods (no body).
+///
+/// Rebuilds the outgoing request from saved headers — used when the original
+/// request body has already been consumed by the first attempt.
+#[instrument(name = "upstream.retry", skip_all, fields(otel.kind = "client", http.method = %method, http.url = %target_url))]
+async fn retry_forward(
+    method: &Method,
+    target_url: &str,
+    headers: &HeaderMap<HeaderValue>,
+    resolved_header: Option<&(String, String)>,
+    trace_ctx: Option<&crate::trace_context::RequestTraceContext>,
+) -> Response {
+    let client = match get_proxy_client() {
+        Ok(client) => client,
+        Err(response) => return *response,
+    };
+    let mut builder = match *method {
+        Method::GET => client.get(target_url),
+        Method::HEAD => client.head(target_url),
+        Method::DELETE => client.delete(target_url),
+        _ => {
+            let m = reqwest::Method::from_bytes(method.as_str().as_bytes())
+                .unwrap_or(reqwest::Method::GET);
+            client.request(m, target_url)
+        }
+    };
+    builder = copy_headers(builder, headers);
+    builder = inject_traceparent(builder, trace_ctx);
+
+    // BYOK: inject resolved credential header (CAB-1250 + CAB-1317)
+    if let Some((name, value)) = resolved_header {
+        if let (Ok(header_name), Ok(header_value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            builder = builder.header(header_name, header_value);
+        }
+    }
+
+    match builder.send().await {
+        Ok(resp) => convert_response(resp),
+        Err(e) => {
+            if e.is_timeout() {
+                (StatusCode::GATEWAY_TIMEOUT, "Gateway timeout").into_response()
+            } else {
+                (StatusCode::BAD_GATEWAY, "Bad gateway").into_response()
+            }
+        }
+    }
+}
+
+/// Check if a URL targets a private/internal IP range (SSRF protection).
+///
+/// Blocks RFC 1918 private IPs, loopback, link-local (including AWS metadata
+/// at 169.254.169.254), and IPv6 loopback/unique-local addresses.
+///
+/// This is defense-in-depth: backend URLs come from the Control Plane (admin-configured),
+/// not from user input. But a compromised or misconfigured CP could still inject
+/// internal targets, so we block them at the proxy level.
+pub fn is_blocked_url(url: &str) -> bool {
+    // Parse the URL to extract the host
+    let parsed = match reqwest::Url::parse(url) {
+        Ok(u) => u,
+        Err(_) => return true, // Unparseable URL = blocked
+    };
+
+    let host = match parsed.host_str() {
+        Some(h) => h,
+        None => return true, // No host = blocked
+    };
+
+    // Try to parse as IP address (strip brackets for IPv6)
+    let host_clean = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        return is_blocked_ip(ip);
+    }
+
+    // Hostname "localhost" is always blocked
+    if host == "localhost" {
+        return true;
+    }
+
+    // Non-IP hostnames are allowed (DNS resolution happens at request time)
+    false
+}
+
+/// Check if an IP address is in a blocked range.
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()               // 127.0.0.0/8
+                || v4.is_private()          // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+                || v4.is_link_local()       // 169.254.0.0/16 (AWS metadata)
+                || v4.is_unspecified()      // 0.0.0.0
+                || v4.is_broadcast() // 255.255.255.255
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()               // ::1
+                || v6.is_unspecified()      // ::
+                // Unique local (fd00::/8) — check first byte
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Inject W3C Trace Context `traceparent` header into outgoing request.
+///
+/// When OTel is active (CAB-1374), propagates the current OTel span context
+/// so downstream services share the same trace_id (visible in Tempo/Grafana).
+///
+/// CAB-1455 Phase 2: when an incoming RequestTraceContext is provided,
+/// propagates the same trace_id with a fresh span_id (new hop in the chain).
+///
+/// Without a valid OTel span or incoming context, generates a random traceparent
+/// using thread-local SmallRng to avoid `getrandom()` syscalls per request.
+fn inject_traceparent(
+    builder: reqwest::RequestBuilder,
+    incoming_ctx: Option<&crate::trace_context::RequestTraceContext>,
+) -> reqwest::RequestBuilder {
+    if crate::telemetry::is_otel_active() {
+        use opentelemetry::propagation::TextMapPropagator;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+        let cx = tracing::Span::current().context();
+        let propagator = TraceContextPropagator::new();
+        let mut inject_map = std::collections::HashMap::new();
+        propagator.inject_context(&cx, &mut inject_map);
+
+        if inject_map.contains_key("traceparent") {
+            let mut b = builder;
+            for (key, value) in inject_map {
+                b = b.header(key, value);
+            }
+            return b;
+        }
+    }
+
+    // CAB-1455 Phase 2: propagate incoming trace_id with a fresh span_id so
+    // the entire distributed trace chain shares one trace_id.
+    if let Some(ctx) = incoming_ctx {
+        let traceparent = TRACE_RNG.with(|rng| {
+            let mut rng = rng.borrow_mut();
+            let mut span_bytes = [0u8; 8];
+            rng.fill(&mut span_bytes);
+            let mut buf = String::with_capacity(55);
+            buf.push_str("00-");
+            buf.push_str(&ctx.trace_id);
+            buf.push('-');
+            hex_encode_into(&span_bytes, &mut buf);
+            buf.push_str("-01");
+            buf
+        });
+        return builder.header("traceparent", traceparent);
+    }
+
+    // Fallback: random traceparent when neither context is available.
+    // Optimized: single 24-byte RNG fill + direct hex write into pre-sized
+    // buffer. Avoids 2 separate String allocations. (CAB-1332)
+    let traceparent = TRACE_RNG.with(|rng| {
+        let mut rng = rng.borrow_mut();
+        let mut bytes = [0u8; 24]; // 16 trace + 8 span in one fill
+        rng.fill(&mut bytes);
+
+        // "00-" (3) + 32 hex (trace) + "-" (1) + 16 hex (span) + "-01" (3) = 55
+        let mut buf = String::with_capacity(55);
+        buf.push_str("00-");
+        hex_encode_into(&bytes[..16], &mut buf);
+        buf.push('-');
+        hex_encode_into(&bytes[16..], &mut buf);
+        buf.push_str("-01");
+        buf
+    });
+    builder.header("traceparent", traceparent)
+}
+
+/// Extract the authenticated user's ID from request extensions.
+///
+/// Returns the `user_id` from the JWT-populated `AuthenticatedUser` extension,
+/// or `"anonymous"` when no authenticated user is present (CAB-1389).
+fn published_route_requires_jwt(state: &AppState, route: &crate::routes::ApiRoute) -> bool {
+    // A route flagged `require_auth` needs a validated caller whatever its
+    // policies; for now that means a JWT bearer.
+    if route.require_auth {
+        return true;
+    }
+    let keys = [
+        Some(route.id.as_str()),
+        route.contract_key.as_deref(),
+        Some(route.path_prefix.as_str()),
+    ];
+    keys.into_iter().flatten().any(|api_id| {
+        state
+            .policy_registry
+            .list_for_api(api_id)
+            .iter()
+            .any(|policy| crate::uac::is_jwt_validation_policy(&policy.policy_type))
+    })
+}
+
+/// Contract-generated routes need caller authentication unless the contract
+/// explicitly opted in with `public: true`. Routes registered directly through
+/// `/admin/apis` (no `contract_key`) are not affected by this check.
+///
+/// Note: only routes with a `jwt_validation` policy validate a bearer and set
+/// an identity. A public contract route or an `/admin/apis` route without that
+/// policy has no identity, so it answers 401 whenever a route-level credential
+/// is configured for it (see the credential check in [`dynamic_proxy`]).
+fn contract_route_denies_by_default(route: &crate::routes::ApiRoute) -> bool {
+    route.contract_key.is_some() && !route.public
+}
+
+/// Validate the caller JWT before proxying a route that has `jwt_validation`.
+///
+/// Missing validator, missing bearer, and invalid tokens all return 401 with
+/// `WWW-Authenticate`. A valid token that carries no tenant, or a tenant other
+/// than the route tenant, returns 403 (see [`authorize_route_tenant`]). Only a
+/// token that passes both checks inserts [`AuthenticatedUser`], so the route
+/// credential is never resolved for a caller of another tenant.
+async fn require_published_route_jwt(
+    state: &AppState,
+    route: &crate::routes::ApiRoute,
+    audience: Option<&str>,
+    request: &mut Request<Body>,
+) -> Result<(), Box<Response>> {
+    let header = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    let Some(header) = header else {
+        return Err(Box::new(bearer_unauthorized(
+            "invalid_request",
+            "Missing Authorization header",
+        )));
+    };
+
+    let Some(validator) = state.jwt_validator.clone() else {
+        warn!("jwt_validation policy present but no Keycloak issuer is configured");
+        return Err(Box::new(bearer_unauthorized(
+            "invalid_token",
+            "JWT validation is not configured",
+        )));
+    };
+
+    let token = match JwtValidator::extract_token(header) {
+        Ok(token) => token,
+        Err(_) => {
+            return Err(Box::new(bearer_unauthorized(
+                "invalid_token",
+                "Malformed Authorization header",
+            )));
+        }
+    };
+
+    let validation = match audience {
+        Some(audience) => validator.validate_with_audience(token, audience).await,
+        None => validator.validate(token).await,
+    };
+    let claims = match validation {
+        Ok(claims) => claims,
+        Err(JwtError::TenantRequired) => {
+            return Err(Box::new(
+                crate::auth::tenant::tenant_required().into_response(),
+            ));
+        }
+        Err(error) => {
+            warn!(error = %error, "JWT validation failed on published route");
+            return Err(Box::new(bearer_unauthorized(
+                "invalid_token",
+                jwt_failure_message(&error),
+            )));
+        }
+    };
+
+    authorize_route_tenant(route, &claims)?;
+
+    let validated = ValidatedToken::new(token.to_string(), claims);
+    request
+        .extensions_mut()
+        .insert(AuthenticatedUser::from_token(validated));
+    Ok(())
+}
+
+/// Bind a validated token to the tenant that owns the route.
+///
+/// The audience only says the token was issued for the gateway (or for the
+/// contract resource); it is shared by every tenant of the realm, so it does
+/// not authorize a tenant. The signed `tenant_id` claim must equal
+/// `route.tenant_id`, otherwise the call is refused with 403 before any
+/// upstream selection, circuit breaker or credential lookup.
+///
+/// There is no implicit exemption: a `cpi-admin` token without a tenant claim
+/// is accepted by the validator, but it is refused here like any other token
+/// without a tenant. A platform admin calls a tenant route with a token scoped
+/// to that tenant. A future cross-tenant mode must be an explicit, audited
+/// opt-in on the contract, not a role check.
+///
+/// The comparison is an exact string match on the canonical `tenant_id` claim
+/// (a string, or a single-element array from a group mapper): no case folding
+/// and no trimming. A token without that claim, or with a different case, gets
+/// 403. The same rule applies to `/admin/apis` routes that carry a
+/// `jwt_validation` policy.
+///
+/// `BackendCredential::shared_with_tenants` is only honored by MCP tool
+/// credentials. It does not open a REST route to other tenants: the REST proxy
+/// stays strict whatever that flag says.
+fn authorize_route_tenant(
+    route: &crate::routes::ApiRoute,
+    claims: &crate::auth::claims::Claims,
+) -> Result<(), Box<Response>> {
+    let tenant = crate::auth::tenant::require_tenant(claims)
+        .map_err(|error| Box::new(error.into_response()))?;
+    if tenant != route.tenant_id {
+        warn!(
+            audit = true,
+            action = "authorization",
+            outcome = "failure",
+            reason = "route_tenant_mismatch",
+            status = 403,
+            route_id = %route.id,
+            "Request denied"
+        );
+        return Err(Box::new(
+            crate::auth::middleware::AuthError::forbidden("Route belongs to another tenant")
+                .into_response(),
+        ));
+    }
+    Ok(())
+}
+
+fn jwt_failure_message(error: &JwtError) -> &'static str {
+    match error {
+        JwtError::Expired => "Token expired",
+        JwtError::InvalidIssuer { .. } => "Invalid token issuer",
+        _ => "Invalid token",
+    }
+}
+
+fn bearer_unauthorized(error: &str, message: &str) -> Response {
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({
+            "error": "unauthorized",
+            "message": message,
+        })),
+    )
+        .into_response();
+    let value = format!("Bearer realm=\"stoa\", error=\"{error}\"");
+    if let Ok(header) = HeaderValue::from_str(&value) {
+        response
+            .headers_mut()
+            .insert(axum::http::header::WWW_AUTHENTICATE, header);
+    }
+    response
+}
+
+fn extract_user_id(extensions: &axum::http::Extensions) -> String {
+    extensions
+        .get::<crate::auth::middleware::AuthenticatedUser>()
+        .map(|u| u.user_id.clone())
+        .unwrap_or_else(|| "anonymous".to_string())
+}
+
+/// Encode bytes as lowercase hex directly into an existing String.
+/// Zero extra allocation — writes into the caller's buffer.
+fn hex_encode_into(bytes: &[u8], buf: &mut String) {
+    const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        buf.push(HEX_CHARS[(b >> 4) as usize] as char);
+        buf.push(HEX_CHARS[(b & 0x0f) as usize] as char);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{Method, StatusCode};
+
+    use super::*;
+
+    fn ping_route() -> crate::routes::ApiRoute {
+        crate::routes::ApiRoute {
+            id: "uac:demo:live-api:0".into(),
+            name: "ping".into(),
+            tenant_id: "demo".into(),
+            path_prefix: "/apis/demo/live-api/ping".into(),
+            backend_url: "http://127.0.0.1:9".into(),
+            methods: vec!["GET".into()],
+            spec_hash: "1".into(),
+            activated: true,
+            classification: None,
+            contract_key: Some("demo:live-api".into()),
+            upstream_http_version: Default::default(),
+            upstreams: vec![],
+            load_balancer: Default::default(),
+            trusted_backend: true,
+            public: false,
+            require_auth: false,
+        }
+    }
+
+    fn jwt_policy(api_id: &str) -> crate::routes::PolicyEntry {
+        crate::routes::PolicyEntry {
+            id: format!("jwt:{api_id}"),
+            name: "jwt_validation".into(),
+            policy_type: "jwt_validation".into(),
+            config: serde_json::json!({}),
+            priority: 0,
+            api_id: api_id.into(),
+        }
+    }
+
+    async fn call(state: AppState, token: Option<&str>) -> axum::response::Response {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let app = axum::Router::new()
+            .fallback(dynamic_proxy)
+            .with_state(state);
+        let mut builder = Request::builder().uri("/apis/demo/live-api/ping");
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        app.oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn www_authenticate(response: &axum::response::Response) -> String {
+        response
+            .headers()
+            .get(axum::http::header::WWW_AUTHENTICATE)
+            .expect("WWW-Authenticate header")
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn route_credential(route_id: &str) -> crate::proxy::credentials::BackendCredential {
+        crate::proxy::credentials::BackendCredential {
+            route_id: route_id.into(),
+            auth_type: crate::proxy::credentials::AuthType::ApiKey,
+            header_name: "X-Backend-Key".into(),
+            header_value: "route-level-test-value".into(),
+            oauth2: None,
+            allowed_origin: None,
+            shared_with_tenants: false,
+        }
+    }
+
+    fn identified_user() -> crate::auth::middleware::AuthenticatedUser {
+        let now = chrono::Utc::now().timestamp();
+        let claims: crate::auth::claims::Claims = serde_json::from_value(serde_json::json!({
+            "sub": "consumer-1",
+            "exp": now + 3600,
+            "iat": now,
+            "iss": "https://issuer.invalid/realms/stoa",
+            "aud": "stoa",
+        }))
+        .expect("claims");
+        crate::auth::middleware::AuthenticatedUser {
+            user_id: "consumer-1".into(),
+            username: None,
+            email: None,
+            tenant_id: Some("demo".into()),
+            claims,
+            raw_token: String::new(),
+        }
+    }
+
+    /// Call the proxy, optionally with an identity already established by an
+    /// upstream middleware.
+    async fn call_with_identity(
+        state: AppState,
+        identity: Option<crate::auth::middleware::AuthenticatedUser>,
+    ) -> axum::response::Response {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let app = axum::Router::new()
+            .fallback(dynamic_proxy)
+            .with_state(state);
+        let mut request = Request::builder()
+            .uri("/apis/demo/live-api/ping")
+            .body(Body::empty())
+            .unwrap();
+        if let Some(identity) = identity {
+            request.extensions_mut().insert(identity);
+        }
+        app.oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn regression_contract_route_without_inbound_auth_is_401() {
+        let state = AppState::new(crate::config::Config::default());
+        state.route_registry.upsert(ping_route());
+
+        let response = call(state.clone(), None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(www_authenticate(&response).contains("error=\"invalid_request\""));
+
+        // A bearer does not open a route that declares no caller authentication.
+        let response = call(state, Some("any-token")).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn regression_public_contract_route_is_not_challenged() {
+        let state = AppState::new(crate::config::Config::default());
+        let mut route = ping_route();
+        route.public = true;
+        state.route_registry.upsert(route);
+        let response = call(state, None).await;
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn admin_route_without_contract_is_unchanged() {
+        let state = AppState::new(crate::config::Config::default());
+        let mut route = ping_route();
+        route.id = "admin-ping".into();
+        route.contract_key = None;
+        state.route_registry.upsert(route);
+        let response = call(state, None).await;
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A route registered without a contract or a `jwt_validation` policy, but
+    /// with `require_auth`, served by `backend`.
+    fn require_auth_route(backend_uri: String) -> crate::routes::ApiRoute {
+        let mut route = ping_route();
+        route.id = "admin-ping".into();
+        route.contract_key = None;
+        route.require_auth = true;
+        route.backend_url = backend_uri;
+        route
+    }
+
+    #[tokio::test]
+    async fn regression_require_auth_route_without_token_is_401() {
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+        let backend = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&backend)
+            .await;
+
+        let state = AppState::new(crate::config::Config::default());
+        state
+            .route_registry
+            .upsert(require_auth_route(backend.uri()));
+
+        let response = call(state, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(www_authenticate(&response).contains("error=\"invalid_request\""));
+        let received = backend.received_requests().await.unwrap_or_default();
+        assert!(
+            received.is_empty(),
+            "the backend must not be called without a bearer token"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_auth_route_with_invalid_bearer_is_401() {
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+        let backend = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&backend)
+            .await;
+
+        let mut state = AppState::new(crate::config::Config::default());
+        // A configured validator: "not-a-jwt" is rejected while decoding the
+        // header, before any discovery or JWKS request.
+        let provider = Arc::new(crate::auth::oidc::OidcProvider::new(
+            crate::auth::oidc::OidcProviderConfig {
+                issuer_url: "http://issuer.invalid/realms/stoa".into(),
+                audience: "stoa".into(),
+                ..crate::auth::oidc::OidcProviderConfig::default()
+            },
+        ));
+        state.jwt_validator = Some(Arc::new(JwtValidator::new(provider)));
+        state
+            .route_registry
+            .upsert(require_auth_route(backend.uri()));
+
+        let response = call(state, Some("not-a-jwt")).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(www_authenticate(&response).contains("error=\"invalid_token\""));
+        let received = backend.received_requests().await.unwrap_or_default();
+        assert!(
+            received.is_empty(),
+            "the backend must not be called with an invalid bearer token"
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_route_credential_is_never_forwarded_without_identity() {
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+        let backend = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&backend)
+            .await;
+
+        let state = AppState::new(crate::config::Config::default());
+        let mut route = ping_route();
+        route.public = true;
+        route.backend_url = backend.uri();
+        state.credential_store.upsert(route_credential(&route.id));
+        state.route_registry.upsert(route);
+
+        let response = call_with_identity(state, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(www_authenticate(&response).contains("error=\"invalid_request\""));
+        let received = backend.received_requests().await.unwrap_or_default();
+        assert!(
+            received.is_empty(),
+            "backend must not be called with the route credential for an anonymous caller"
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_admin_route_credential_is_never_forwarded_without_identity() {
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+        let backend = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&backend)
+            .await;
+
+        let state = AppState::new(crate::config::Config::default());
+        let mut route = ping_route();
+        route.id = "admin-ping".into();
+        route.contract_key = None;
+        route.backend_url = backend.uri();
+        state.credential_store.upsert(route_credential(&route.id));
+        state.route_registry.upsert(route);
+
+        let response = call_with_identity(state, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let received = backend.received_requests().await.unwrap_or_default();
+        assert!(received.is_empty());
+    }
+
+    #[tokio::test]
+    async fn regression_anonymous_credential_refusal_leaves_lb_state_untouched() {
+        let upstream_url = "http://lb-regression-upstream.invalid:9";
+        let state = AppState::new(crate::config::Config::default());
+        let mut route = ping_route();
+        route.id = "admin-lb-ping".into();
+        route.contract_key = None;
+        route.upstreams = vec![crate::lb::Upstream {
+            url: upstream_url.into(),
+            weight: 1,
+            health_check_path: None,
+        }];
+        state.credential_store.upsert(route_credential(&route.id));
+        state.route_registry.upsert(route);
+
+        let gauge = crate::metrics::LB_UPSTREAM_ACTIVE.with_label_values(&[upstream_url]);
+        let before = gauge.get();
+        for _ in 0..3 {
+            let response = call_with_identity(state.clone(), None).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(
+            gauge.get(),
+            before,
+            "a refused call must not leave an active upstream connection behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_credential_is_forwarded_for_identified_caller() {
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+        let backend = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&backend)
+            .await;
+
+        let state = AppState::new(crate::config::Config::default());
+        let mut route = ping_route();
+        route.public = true;
+        route.backend_url = backend.uri();
+        state.credential_store.upsert(route_credential(&route.id));
+        state.route_registry.upsert(route);
+
+        let response = call_with_identity(state, Some(identified_user())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = backend.received_requests().await.unwrap_or_default();
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            received[0]
+                .headers
+                .get("x-backend-key")
+                .and_then(|value| value.to_str().ok()),
+            Some("route-level-test-value")
+        );
+    }
+
+    #[tokio::test]
+    async fn jwt_policy_missing_token_is_401_with_www_authenticate() {
+        let state = AppState::new(crate::config::Config::default());
+        let route = ping_route();
+        state.policy_registry.upsert(jwt_policy(&route.id));
+        state.route_registry.upsert(route);
+        let response = call(state, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let header = response
+            .headers()
+            .get(axum::http::header::WWW_AUTHENTICATE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(header.contains("error=\"invalid_request\""));
+    }
+
+    #[tokio::test]
+    async fn jwt_policy_without_validator_fail_closes() {
+        let state = AppState::new(crate::config::Config::default());
+        let route = ping_route();
+        state.policy_registry.upsert(jwt_policy(&route.id));
+        state.route_registry.upsert(route);
+        let response = call(state, Some("not-a-jwt")).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let header = response
+            .headers()
+            .get(axum::http::header::WWW_AUTHENTICATE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(header.contains("error=\"invalid_token\""));
+    }
+
+    #[test]
+    fn test_is_retryable_status() {
+        assert!(is_retryable_status(StatusCode::BAD_GATEWAY)); // 502
+        assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE)); // 503
+        assert!(!is_retryable_status(StatusCode::OK)); // 200
+        assert!(!is_retryable_status(StatusCode::NOT_FOUND)); // 404
+        assert!(!is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR)); // 500
+        assert!(!is_retryable_status(StatusCode::GATEWAY_TIMEOUT)); // 504
+    }
+
+    #[test]
+    fn test_is_idempotent() {
+        assert!(is_idempotent(&Method::GET));
+        assert!(is_idempotent(&Method::HEAD));
+        assert!(is_idempotent(&Method::DELETE));
+        assert!(is_idempotent(&Method::OPTIONS));
+        assert!(!is_idempotent(&Method::POST));
+        assert!(!is_idempotent(&Method::PUT));
+        assert!(!is_idempotent(&Method::PATCH));
+    }
+
+    #[test]
+    fn test_is_hop_by_hop() {
+        assert!(is_hop_by_hop("connection"));
+        assert!(is_hop_by_hop("transfer-encoding"));
+        assert!(is_hop_by_hop("host"));
+        assert!(!is_hop_by_hop("content-type"));
+        assert!(!is_hop_by_hop("authorization"));
+    }
+
+    #[test]
+    fn test_ssrf_blocked_private_ips() {
+        assert!(is_blocked_url("http://127.0.0.1:8080/api"));
+        assert!(is_blocked_url("http://10.0.0.1/internal"));
+        assert!(is_blocked_url("http://192.168.1.1/api"));
+        assert!(is_blocked_url("http://localhost:3000"));
+        assert!(!is_blocked_url("http://example.com/api"));
+        // RFC 5737 TEST-NET-1 is outside Rust's RFC 1918 private check.
+        assert!(!is_blocked_url("http://192.0.2.10:8080/health"));
+    }
+
+    #[test]
+    fn test_traceparent_format() {
+        let client = reqwest::Client::new();
+        let builder = client.get("http://example.com");
+        let builder = inject_traceparent(builder, None);
+        // Build request to inspect headers
+        let req = builder.build().expect("build request");
+        let tp = req
+            .headers()
+            .get("traceparent")
+            .expect("traceparent header")
+            .to_str()
+            .expect("valid string");
+
+        // Format: 00-{32hex}-{16hex}-01
+        let parts: Vec<&str> = tp.split('-').collect();
+        assert_eq!(parts.len(), 4, "traceparent should have 4 parts");
+        assert_eq!(parts[0], "00", "version should be 00");
+        assert_eq!(parts[1].len(), 32, "trace-id should be 32 hex chars");
+        assert_eq!(parts[2].len(), 16, "span-id should be 16 hex chars");
+        assert_eq!(parts[3], "01", "flags should be 01 (sampled)");
+    }
+
+    #[test]
+    fn test_extract_user_id_anonymous_fallback() {
+        let extensions = axum::http::Extensions::new();
+        let user_id = extract_user_id(&extensions);
+        assert_eq!(user_id, "anonymous");
+    }
+
+    #[test]
+    fn test_extract_user_id_from_authenticated_user() {
+        use crate::auth::claims::Claims;
+        use crate::auth::middleware::AuthenticatedUser;
+
+        let user = AuthenticatedUser {
+            user_id: "user-abc-123".to_string(),
+            username: Some("alice".to_string()),
+            email: None,
+            tenant_id: Some("acme".to_string()),
+            claims: Claims {
+                sub: "user-abc-123".to_string(),
+                exp: 9999999999,
+                iat: 0,
+                iss: "https://auth.example.com".to_string(),
+                aud: Default::default(),
+                azp: None,
+                preferred_username: Some("alice".to_string()),
+                email: None,
+                email_verified: None,
+                name: None,
+                given_name: None,
+                family_name: None,
+                acr: None,
+                amr: None,
+                legacy_tenant: None,
+                tenant: None,
+                realm_access: None,
+                resource_access: None,
+                sid: None,
+                typ: None,
+                scope: None,
+                scp: None,
+                cnf: None,
+                sub_account_id: None,
+                master_account_id: None,
+                worker_name: None,
+                worker_roles: None,
+                supervision_tier: None,
+            },
+            raw_token: "test.jwt.token".to_string(),
+        };
+
+        let mut extensions = axum::http::Extensions::new();
+        extensions.insert(user);
+
+        let user_id = extract_user_id(&extensions);
+        assert_eq!(user_id, "user-abc-123");
+    }
+
+    #[test]
+    fn test_traceparent_uniqueness() {
+        let client = reqwest::Client::new();
+
+        let b1 = inject_traceparent(client.get("http://example.com"), None);
+        let b2 = inject_traceparent(client.get("http://example.com"), None);
+
+        let r1 = b1.build().expect("build");
+        let r2 = b2.build().expect("build");
+
+        let tp1 = r1.headers().get("traceparent").unwrap().to_str().unwrap();
+        let tp2 = r2.headers().get("traceparent").unwrap().to_str().unwrap();
+
+        assert_ne!(tp1, tp2, "each request should get a unique traceparent");
+    }
+
+    #[test]
+    fn test_traceparent_propagation_preserves_trace_id() {
+        let incoming = crate::trace_context::RequestTraceContext {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+            parent_span_id: "00f067aa0ba902b7".to_string(),
+            traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+        };
+
+        let client = reqwest::Client::new();
+        let builder = inject_traceparent(client.get("http://example.com"), Some(&incoming));
+        let req = builder.build().expect("build request");
+        let tp = req
+            .headers()
+            .get("traceparent")
+            .expect("traceparent header")
+            .to_str()
+            .expect("valid string");
+
+        let parts: Vec<&str> = tp.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "00", "version preserved");
+        assert_eq!(
+            parts[1], "4bf92f3577b34da6a3ce929d0e0e4736",
+            "trace_id must be propagated from incoming context"
+        );
+        assert_eq!(parts[2].len(), 16, "span_id is 16 hex chars");
+        assert_ne!(
+            parts[2], "00f067aa0ba902b7",
+            "span_id must differ from incoming (new hop)"
+        );
+        assert_eq!(parts[3], "01", "flags sampled");
+    }
+
+    #[test]
+    fn regression_copy_headers_then_inject_yields_single_traceparent() {
+        let ctx = crate::trace_context::RequestTraceContext {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            parent_span_id: "00f067aa0ba902b7".into(),
+            traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("traceparent", ctx.traceparent.parse().unwrap());
+        headers.insert("tracestate", HeaderValue::from_static("vendor=value"));
+        headers.insert("x-custom", HeaderValue::from_static("keep-me"));
+
+        let client = reqwest::Client::new();
+        let builder = copy_headers(client.get("http://example.com"), &headers);
+        let request = inject_traceparent(builder, Some(&ctx)).build().unwrap();
+        let headers = request.headers();
+        assert_eq!(headers.get_all("traceparent").iter().count(), 1);
+
+        let traceparent = headers["traceparent"].to_str().unwrap();
+        let parts: Vec<_> = traceparent.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[1], ctx.trace_id);
+        assert_ne!(parts[2], ctx.parent_span_id);
+        assert_eq!(headers["tracestate"], "vendor=value");
+        assert_eq!(headers["x-custom"], "keep-me");
+    }
+
+    #[test]
+    fn regression_malformed_incoming_traceparent_not_forwarded() {
+        use opentelemetry::{propagation::TextMapPropagator, trace::TraceContextExt};
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use std::collections::HashMap;
+
+        let mut headers = HeaderMap::new();
+        headers.insert("traceparent", HeaderValue::from_static("garbage"));
+
+        let client = reqwest::Client::new();
+        let builder = copy_headers(client.get("http://example.com"), &headers);
+        let request = inject_traceparent(builder, None).build().unwrap();
+        let headers = request.headers();
+        assert_eq!(headers.get_all("traceparent").iter().count(), 1);
+
+        let traceparent = headers["traceparent"].to_str().unwrap();
+        assert_eq!(traceparent.len(), 55);
+        let carrier = HashMap::from([("traceparent".to_owned(), traceparent.to_owned())]);
+        let context = TraceContextPropagator::new().extract(&carrier);
+        assert!(context.span().span_context().is_valid());
+    }
+
+    #[tokio::test]
+    async fn regression_proxy_client_init_failure_returns_generic_503() {
+        let invalid_client = || reqwest::Client::builder().user_agent("\n").build();
+        for version in [
+            UpstreamHttpVersion::H1,
+            UpstreamHttpVersion::Auto,
+            UpstreamHttpVersion::H2,
+        ] {
+            let clients = ProxyClients {
+                h1: invalid_client(),
+                auto_client: invalid_client(),
+                h2: invalid_client(),
+            };
+            let response = select_proxy_client(&clients, version).unwrap_err();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), b"Proxy service unavailable");
+        }
+
+        // A failed client must not disable healthy clients for other versions.
+        let mixed = ProxyClients {
+            h1: invalid_client(),
+            auto_client: invalid_client(),
+            h2: reqwest::Client::builder().http2_prior_knowledge().build(),
+        };
+        let h2 = select_proxy_client(&mixed, UpstreamHttpVersion::H2).unwrap();
+        assert!(std::ptr::eq(h2, mixed.h2.as_ref().unwrap()));
+        let response = select_proxy_client(&mixed, UpstreamHttpVersion::H1).unwrap_err();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn forward_validation_errors_return_safe_responses() {
+        for (method, status, message) in [
+            (
+                Method::TRACE,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Method not allowed",
+            ),
+            (Method::GET, StatusCode::BAD_GATEWAY, "Bad gateway"),
+        ] {
+            let response = forward_request(
+                Request::new(Body::empty()),
+                &method,
+                "invalid target",
+                None,
+                None,
+                UpstreamHttpVersion::H1,
+            )
+            .await;
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), message.as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_upstream_response_preserves_status_and_body() {
+        let upstream = reqwest::Response::from(axum::http::Response::new("ok"));
+        let response = convert_response(upstream);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"ok");
+    }
+
+    #[test]
+    fn test_client_selection_h1() {
+        let client = get_client_for_version(UpstreamHttpVersion::H1).unwrap();
+        // Should return a valid client (same pointer as h1 field)
+        let clients = get_proxy_clients();
+        assert!(std::ptr::eq(client, clients.h1.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn test_client_selection_auto() {
+        let client = get_client_for_version(UpstreamHttpVersion::Auto).unwrap();
+        let clients = get_proxy_clients();
+        assert!(std::ptr::eq(client, clients.auto_client.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn test_client_selection_h2() {
+        let client = get_client_for_version(UpstreamHttpVersion::H2).unwrap();
+        let clients = get_proxy_clients();
+        assert!(std::ptr::eq(client, clients.h2.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn test_default_proxy_client_is_h1() {
+        // get_proxy_client() should return h1 for backward compatibility
+        let client = get_proxy_client().unwrap();
+        let clients = get_proxy_clients();
+        assert!(std::ptr::eq(client, clients.h1.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn test_traceparent_propagation_unique_span_ids() {
+        let incoming = crate::trace_context::RequestTraceContext {
+            trace_id: "abcdef1234567890abcdef1234567890".to_string(),
+            parent_span_id: "1111111111111111".to_string(),
+            traceparent: "00-abcdef1234567890abcdef1234567890-1111111111111111-01".to_string(),
+        };
+
+        let client = reqwest::Client::new();
+        let b1 = inject_traceparent(client.get("http://example.com"), Some(&incoming));
+        let b2 = inject_traceparent(client.get("http://example.com"), Some(&incoming));
+
+        let r1 = b1.build().expect("build");
+        let r2 = b2.build().expect("build");
+
+        let tp1 = r1.headers().get("traceparent").unwrap().to_str().unwrap();
+        let tp2 = r2.headers().get("traceparent").unwrap().to_str().unwrap();
+
+        let span1 = tp1.split('-').nth(2).unwrap();
+        let span2 = tp2.split('-').nth(2).unwrap();
+
+        // Same trace_id for both
+        assert_eq!(
+            tp1.split('-').nth(1).unwrap(),
+            tp2.split('-').nth(1).unwrap(),
+            "both should share the same trace_id"
+        );
+        // Different span_ids
+        assert_ne!(span1, span2, "each call must generate a unique span_id");
+    }
+}

@@ -1,0 +1,14 @@
+---
+source: tests/contract/tools.rs
+assertion_line: 58
+expression: json
+---
+{
+  "content": [
+    {
+      "text": "JWT authentication is unavailable",
+      "type": "text"
+    }
+  ],
+  "isError": true
+}

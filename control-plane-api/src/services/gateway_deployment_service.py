@@ -1,0 +1,321 @@
+"""Service layer for gateway deployment orchestration.
+
+Extracts business logic from the gateway_deployments router and adds Kafka
+event emission for the sync engine to consume.
+"""
+
+import hashlib
+import json
+import logging
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.config import settings
+from src.models.catalog import APICatalog
+from src.models.gateway_deployment import DeploymentSyncStatus, GatewayDeployment
+from src.repositories.gateway_deployment import GatewayDeploymentRepository
+from src.repositories.gateway_instance import GatewayInstanceRepository
+from src.services.kafka_service import Topics, kafka_service
+from src.services.sync_step_tracker import SyncStepTracker
+
+logger = logging.getLogger(__name__)
+
+LIFECYCLE_DEPLOYMENT_ENDPOINT = "POST /v1/tenants/{tenant_id}/apis/{api_id}/lifecycle/deployments"
+
+
+class GatewayDeploymentService:
+    """Business logic for deploying APIs to gateways."""
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+        self.deploy_repo = GatewayDeploymentRepository(db)
+        self.gw_repo = GatewayInstanceRepository(db)
+
+    @staticmethod
+    def _desired_state_git_metadata(api_catalog) -> dict:
+        """Return Git provenance metadata for a materialized desired state."""
+        git_path = getattr(api_catalog, "git_path", None) or (
+            f"tenants/{api_catalog.tenant_id}/apis/{api_catalog.api_name}"
+        )
+        git_commit_sha = getattr(api_catalog, "git_commit_sha", None)
+        if git_commit_sha:
+            return {
+                "desired_source": "git",
+                "git_sync_status": "up_to_date",
+                "desired_commit_sha": git_commit_sha,
+                "desired_git_path": git_path,
+            }
+        return {
+            "desired_source": "db_shortcut",
+            "git_sync_status": "git_sync_disabled" if not settings.GIT_SYNC_ON_WRITE else "missing_commit",
+            "desired_commit_sha": None,
+            "desired_git_path": git_path,
+        }
+
+    @staticmethod
+    def build_desired_state(api_catalog) -> dict:
+        """Build desired state dict from an API catalog entry.
+
+        Computes a SHA256 spec_hash from the OpenAPI spec or metadata.
+        """
+        spec_data = api_catalog.openapi_spec or api_catalog.api_metadata or {}
+        spec_hash = hashlib.sha256(json.dumps(spec_data, sort_keys=True, default=str).encode()).hexdigest()
+
+        # Extract backend_url from OpenAPI servers or api_metadata
+        backend_url = ""
+        metadata = api_catalog.api_metadata or {}
+        if isinstance(metadata, dict):
+            backend_url = metadata.get("backend_url", metadata.get("url", ""))
+        if not backend_url and isinstance(spec_data, dict):
+            servers = spec_data.get("servers", [])
+            if servers and isinstance(servers, list) and isinstance(servers[0], dict):
+                backend_url = servers[0].get("url", "")
+
+        # Extract HTTP methods from OpenAPI spec paths
+        methods: set[str] = set()
+        if isinstance(spec_data, dict):
+            paths = spec_data.get("paths", {})
+            if isinstance(paths, dict):
+                for path_item in paths.values():
+                    if isinstance(path_item, dict):
+                        for method in path_item:
+                            if method.lower() in {"get", "post", "put", "patch", "delete", "head", "options"}:
+                                methods.add(method.upper())
+
+        return {
+            "spec_hash": spec_hash,
+            "version": api_catalog.version,
+            "api_name": api_catalog.api_name,
+            "api_id": api_catalog.api_id,
+            "api_catalog_id": str(api_catalog.id),
+            "tenant_id": api_catalog.tenant_id,
+            "backend_url": backend_url,
+            "methods": sorted(methods) if methods else ["GET", "POST", "PUT", "DELETE"],
+            "activated": True,
+            "openapi_spec": spec_data if spec_data else None,
+            **GatewayDeploymentService._desired_state_git_metadata(api_catalog),
+        }
+
+    @staticmethod
+    def _requires_git_backed_desired_state(gateway) -> bool:
+        """Return True for environments where direct DB-only deployment is forbidden."""
+        environment = (getattr(gateway, "environment", "") or "").strip().lower()
+        return environment in {"prod", "production"}
+
+    @classmethod
+    def require_git_backed_desired_state(cls, api_catalog: APICatalog, gateway: Any) -> None:
+        """Apply the same production provenance gate to every deployment path."""
+        if cls._requires_git_backed_desired_state(gateway) and not getattr(api_catalog, "git_commit_sha", None):
+            raise PermissionError(
+                "Production deployment requires a Git-backed UAC/catalog desired state "
+                f"before targeting gateway '{gateway.name}'."
+            )
+
+    @classmethod
+    def build_desired_state_for_gateway(cls, api_catalog, gateway, *, target_source: str) -> dict:
+        """Build desired state and stamp the concrete gateway target."""
+        return {
+            **cls.build_desired_state(api_catalog),
+            "target_gateway_name": getattr(gateway, "name", None),
+            "target_environment": getattr(gateway, "environment", None),
+            "target_source": target_source,
+        }
+
+    async def deploy_api(
+        self,
+        api_catalog_id: UUID,
+        gateway_instance_ids: list[UUID],
+        emit_sync_requests: bool = True,
+    ) -> list[GatewayDeployment]:
+        """Deploy an API to one or more gateways.
+
+        Creates or updates GatewayDeployment records with PENDING status,
+        then emits Kafka events on gateway-sync-requests.
+
+        Raises:
+            ValueError: If API catalog entry or gateway not found.
+        """
+        result = await self.db.execute(select(APICatalog).where(APICatalog.id == api_catalog_id))
+        api_catalog = result.scalar_one_or_none()
+        if not api_catalog:
+            raise ValueError("API catalog entry not found")
+        if _is_lifecycle_managed_catalog(api_catalog):
+            raise PermissionError(
+                f"API '{api_catalog.api_id}' is lifecycle-managed. Use {LIFECYCLE_DEPLOYMENT_ENDPOINT} instead."
+            )
+
+        now = datetime.now(UTC)
+        deployments: list[GatewayDeployment] = []
+
+        for gw_id in gateway_instance_ids:
+            gateway = await self.gw_repo.get_by_id(gw_id)
+            if not gateway:
+                raise ValueError(f"Gateway instance {gw_id} not found")
+            if not gateway.enabled:
+                raise PermissionError(f"Gateway '{gateway.name}' is disabled. Enable it before deploying.")
+            self.require_git_backed_desired_state(api_catalog, gateway)
+
+            existing = await self.deploy_repo.get_by_api_and_gateway(api_catalog_id, gw_id)
+            desired_state = self.build_desired_state_for_gateway(api_catalog, gateway, target_source="direct")
+
+            if existing:
+                if existing.desired_state == desired_state:
+                    deployments.append(existing)
+                    continue
+                existing.desired_state = desired_state
+                existing.desired_at = now
+                existing.sync_status = DeploymentSyncStatus.PENDING
+                existing.sync_error = None
+                existing.sync_attempts = 0
+                existing.desired_generation = (existing.desired_generation or 0) + 1
+                await self.deploy_repo.update(existing)
+                deployments.append(existing)
+            else:
+                deployment = GatewayDeployment(
+                    api_catalog_id=api_catalog_id,
+                    gateway_instance_id=gw_id,
+                    desired_state=desired_state,
+                    desired_at=now,
+                    sync_status=DeploymentSyncStatus.PENDING,
+                )
+                deployment = await self.deploy_repo.create(deployment)
+                deployments.append(deployment)
+
+        if emit_sync_requests and settings.is_sync_engine_enabled:
+            await self._emit_sync_requests(deployments, api_catalog.tenant_id)
+
+        if settings.is_sse_enabled:
+            await self._emit_sse_events(deployments, api_catalog.tenant_id)
+
+        # Record event_emitted step for observability
+        for dep in deployments:
+            tracker = SyncStepTracker.from_list(dep.sync_steps or [])
+            tracker.start("event_emitted")
+            tracker.complete(
+                "event_emitted",
+                detail=f"kafka={'yes' if emit_sync_requests and settings.is_sync_engine_enabled else 'no'} "
+                f"sse={'yes' if settings.is_sse_enabled else 'no'}",
+            )
+            dep.sync_steps = tracker.to_list()
+            await self.deploy_repo.update(dep)
+
+        logger.info(
+            "Deployed API %s to %d gateway(s) (mode=%s)",
+            api_catalog.api_name,
+            len(deployments),
+            settings.DEPLOY_MODE,
+        )
+        return deployments
+
+    async def undeploy(self, deployment_id: UUID) -> None:
+        """Undeploy an API from a gateway.
+
+        If the deployment has a gateway_resource_id (was synced), marks DELETING.
+        Otherwise, deletes the record directly.
+        """
+        deployment = await self.deploy_repo.get_by_id(deployment_id)
+        if not deployment:
+            raise ValueError("Deployment not found")
+        await self._raise_if_lifecycle_managed_deployment(deployment)
+
+        if deployment.gateway_resource_id or settings.is_sse_enabled:
+            deployment.sync_status = DeploymentSyncStatus.DELETING
+            deployment.desired_generation = (deployment.desired_generation or 0) + 1
+            await self.deploy_repo.update(deployment)
+            if settings.is_sync_engine_enabled:
+                await self._emit_sync_request(deployment)
+            if settings.is_sse_enabled:
+                await self._emit_sse_events([deployment], (deployment.desired_state or {}).get("tenant_id", ""))
+        else:
+            await self.deploy_repo.delete(deployment)
+
+    async def force_sync(self, deployment_id: UUID) -> GatewayDeployment:
+        """Force re-sync a deployment (reset to PENDING, emit Kafka)."""
+        deployment = await self.deploy_repo.get_by_id(deployment_id)
+        if not deployment:
+            raise ValueError("Deployment not found")
+        await self._raise_if_lifecycle_managed_deployment(deployment)
+
+        deployment.sync_status = DeploymentSyncStatus.PENDING
+        deployment.sync_error = None
+        deployment.sync_attempts = 0
+        deployment.desired_generation = (deployment.desired_generation or 0) + 1
+        await self.deploy_repo.update(deployment)
+
+        if settings.is_sync_engine_enabled:
+            await self._emit_sync_request(deployment)
+        if settings.is_sse_enabled:
+            await self._emit_sse_events([deployment], (deployment.desired_state or {}).get("tenant_id", ""))
+        return deployment
+
+    async def _emit_sync_requests(self, deployments: list[GatewayDeployment], tenant_id: str) -> None:
+        """Emit Kafka events for a batch of deployments."""
+        for dep in deployments:
+            try:
+                await kafka_service.publish(
+                    topic=Topics.GATEWAY_SYNC_REQUESTS,
+                    event_type="sync-deployment",
+                    tenant_id=tenant_id or "",
+                    payload={"deployment_id": str(dep.id)},
+                )
+            except Exception as e:
+                logger.warning("Failed to emit sync request for %s: %s", dep.id, e)
+
+    async def _emit_sync_request(self, deployment: GatewayDeployment) -> None:
+        """Emit a single Kafka sync request event."""
+        tenant_id = (deployment.desired_state or {}).get("tenant_id", "")
+        try:
+            await kafka_service.publish(
+                topic=Topics.GATEWAY_SYNC_REQUESTS,
+                event_type="sync-deployment",
+                tenant_id=tenant_id,
+                payload={"deployment_id": str(deployment.id)},
+            )
+        except Exception as e:
+            logger.warning("Failed to emit sync request for %s: %s", deployment.id, e)
+
+    @staticmethod
+    def queue_sse_event(db: AsyncSession, dep: GatewayDeployment, tenant_id: str) -> None:
+        """Queue one O1 payload in its transaction; delivery happens after commit."""
+        from src.events.transactional import queue_link_event
+
+        queue_link_event(
+            db,
+            tenant_id=tenant_id,
+            event_type="undeploy" if dep.sync_status == DeploymentSyncStatus.DELETING else "sync-deployment",
+            data={
+                "deployment_id": str(dep.id),
+                "api_catalog_id": str(dep.api_catalog_id),
+                "gateway_instance_id": str(dep.gateway_instance_id),
+                "sync_status": dep.sync_status.value,
+                "desired_state": dep.desired_state,
+                "desired_generation": dep.desired_generation,
+            },
+            gateway_id=str(dep.gateway_instance_id),
+        )
+
+    async def _emit_sse_events(self, deployments: list[GatewayDeployment], tenant_id: str) -> None:
+        """Preserve the existing producer's best-effort notification behavior."""
+        for dep in deployments:
+            try:
+                self.queue_sse_event(self.db, dep, tenant_id)
+            except Exception as e:
+                logger.warning("Failed to emit SSE event for deployment %s: %s", dep.id, e)
+
+    async def _raise_if_lifecycle_managed_deployment(self, deployment: GatewayDeployment) -> None:
+        result = await self.db.execute(select(APICatalog).where(APICatalog.id == deployment.api_catalog_id))
+        api_catalog = result.scalar_one_or_none()
+        if _is_lifecycle_managed_catalog(api_catalog):
+            raise ValueError(
+                f"GatewayDeployment '{deployment.id}' belongs to lifecycle-managed API "
+                f"'{api_catalog.api_id}'. Use lifecycle operations instead."
+            )
+
+
+def _is_lifecycle_managed_catalog(api_catalog: object) -> bool:
+    metadata = getattr(api_catalog, "api_metadata", None)
+    return isinstance(metadata, dict) and isinstance(metadata.get("lifecycle"), dict)

@@ -1,0 +1,37 @@
+# Terraform providers (binaires, pas ton code)
+**/.terraform/providers/
+**/.terraform/modules/
+*.tfstate
+*.tfstate.backup
+
+# Node dependencies (pas ton code)
+**/node_modules/
+
+# Git objects (pas ton code)
+.git/objects/
+.git/index
+
+# Build artifacts
+**/dist/
+**/build/
+**/__pycache__/
+**/*.pyc
+
+# Python virtual environments (12K+ fichiers de bruit)
+**/.venv/
+
+# Generated code (32K LOC, zero valeur pour Claude)
+shared/api-types/generated.ts
+
+# Archive — dead code ancien MCP Gateway Python (34K LOC)
+archive/
+
+# Coverage reports
+**/coverage/
+
+# Lock files (volumineux, inutiles pour le raisonnement)
+**/package-lock.json
+**/Cargo.lock
+**/poetry.lock
+**/yarn.lock
+**/pnpm-lock.yaml
