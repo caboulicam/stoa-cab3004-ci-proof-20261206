@@ -50,7 +50,8 @@ bad=0
 for f in "${cert_files[@]}"; do if [[ -d "$certs/$f" ]]; then bad=$((bad+1)); fi; done
 echo "Pristine bind sources created as directories: $bad/5"
 cleanup
-for f in "${cert_files[@]}"; do if [[ -d "$certs/$f" ]]; then rmdir "$certs/$f"; fi; done
+for f in "${cert_files[@]}"; do if [[ -d "$certs/$f" ]]; then sudo rmdir "$certs/$f"; fi; done
+if [[ -d "$certs" ]]; then sudo rmdir "$certs"; fi
 mkdir -p "$certs"
 openssl req -new -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=STOA ephemeral demo CA' -addext 'basicConstraints=critical,CA:TRUE' -keyout "$out/ca.key" -out "$certs/root-ca.pem" 2>/dev/null
 openssl req -new -newkey rsa:2048 -nodes -subj '/C=DE/L=Test/O=Test/OU=SSL/CN=node.example.com' -keyout "$certs/esnode-key.pem" -out "$out/node.csr" 2>/dev/null
