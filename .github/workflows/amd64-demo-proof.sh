@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+root=$PWD
+cd deploy/docker-compose
+test "$(uname -m)" = x86_64
+echo "Runner $(uname -m), Docker $(docker info --format '{{.OSType}}/{{.Architecture}}'), Compose $(docker compose version --short)"
+test "$(docker info --format '{{.OSType}}/{{.Architecture}}')" = linux/x86_64
+export DOCKER_DEFAULT_PLATFORM=linux/amd64
+echo "vm.max_map_count=$(sysctl -n vm.max_map_count)"
+if (( $(sysctl -n vm.max_map_count) < 262144 )); then sudo sysctl -w vm.max_map_count=262144; fi
+export COMPOSE_PROJECT_NAME=stoa-amd64-proof-${GITHUB_RUN_ID}
+out=$(mktemp -d)
+"$root/scripts/demo/gen-env.sh"
+# Preserve real services and pins, with host publishing removed except localhost Gateway.
+docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile demo config --format json > "$out/render.json"
+python3 - "$out" <<'PY'
+import json,pathlib,sys
+d=pathlib.Path(sys.argv[1]); s=json.loads((d/'render.json').read_text())
+assert len(s['services']) >= 25
+assert all(not x.get('build') and not x.get('container_name') and not x.get('privileged') and x.get('network_mode')!='host' for x in s['services'].values())
+assert all(not x.get('external') for x in list(s.get('volumes',{}).values())+list(s.get('networks',{}).values()))
+lines=['services:']
+for k,v in s['services'].items():
+ lines.extend([f'  {k}:','    platform: linux/amd64'])
+ if v.get('ports'):
+  lines.append('    ports: !override ["127.0.0.1:18080:8080"]' if k=='stoa-gateway' else '    ports: !reset []')
+(d/'runner.yml').write_text('\n'.join(lines)+'\n')
+(d/'render.json').unlink()
+print(f"Preflight: {len(s['services'])} services, no builds, isolated namespace, no public host ports")
+PY
+c=(docker compose -f docker-compose.yml -f docker-compose.demo.yml -f "$out/runner.yml" --profile demo)
+certs=config/opensearch/certs
+cleanup() { "${c[@]}" down -v --timeout 15 >"$out/cleanup.log" 2>&1 || true; }
+trap cleanup EXIT
+cert_files=(root-ca.pem esnode.pem esnode-key.pem kirk.pem kirk-key.pem)
+for f in "${cert_files[@]}"; do test ! -e "$certs/$f"; done
+echo "Fresh checkout: five required OpenSearch TLS bind sources absent"
+# Isolate the original failure, then recover with per-run TLS in this disposable runner.
+"${c[@]}" up -d --no-build opensearch >"$out/pristine.log" 2>&1 || true
+for i in {1..20}; do
+ "${c[@]}" logs --no-color opensearch >"$out/pristine-search.log" 2>&1 || true
+ if grep -Eiq 'read.*(esnode|root-ca)|is a directory|failed to load.*(SSL|SSLConfig)|Unable to.*(pem|SSL)' "$out/pristine-search.log"; then
+  echo 'Pristine OpenSearch logged a TLS file/config loading error'
+  break
+ fi
+ sleep 2
+done
+bad=0
+for f in "${cert_files[@]}"; do if [[ -d "$certs/$f" ]]; then bad=$((bad+1)); fi; done
+echo "Pristine bind sources created as directories: $bad/5"
+cleanup
+for f in "${cert_files[@]}"; do if [[ -d "$certs/$f" ]]; then rmdir "$certs/$f"; fi; done
+mkdir -p "$certs"
+openssl req -new -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=STOA ephemeral demo CA' -addext 'basicConstraints=critical,CA:TRUE' -keyout "$out/ca.key" -out "$certs/root-ca.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj '/C=DE/L=Test/O=Test/OU=SSL/CN=node.example.com' -keyout "$certs/esnode-key.pem" -out "$out/node.csr" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj '/C=de/L=test/O=client/OU=client/CN=kirk' -keyout "$certs/kirk-key.pem" -out "$out/admin.csr" 2>/dev/null
+printf '%s\n' 'extendedKeyUsage=serverAuth,clientAuth' 'subjectAltName=DNS:opensearch,DNS:localhost,DNS:node.example.com,IP:127.0.0.1' > "$out/node.ext"
+printf '%s\n' 'extendedKeyUsage=clientAuth' > "$out/admin.ext"
+openssl x509 -req -in "$out/node.csr" -CA "$certs/root-ca.pem" -CAkey "$out/ca.key" -set_serial 100 -days 2 -extfile "$out/node.ext" -out "$certs/esnode.pem" 2>/dev/null
+openssl x509 -req -in "$out/admin.csr" -CA "$certs/root-ca.pem" -CAkey "$out/ca.key" -set_serial 101 -days 2 -extfile "$out/admin.ext" -out "$certs/kirk.pem" 2>/dev/null
+chmod 0644 "$certs/"*.pem
+for f in "${cert_files[@]}"; do test -f "$certs/$f"; done
+openssl verify -CAfile "$certs/root-ca.pem" "$certs/esnode.pem" "$certs/kirk.pem"
+rm "$out/ca.key"
+echo "Starting full demo on native AMD64 with ephemeral OpenSearch TLS"
+start=$(date +%s)
+set +e
+"${c[@]}" up -d --no-build --wait --wait-timeout 300 >"$out/full.log" 2>&1
+rc=$?
+set -e
+echo "Compose status: $rc, elapsed: $(($(date +%s)-start))s"
+"${c[@]}" ps -a --format json | jq -cs '[.[]|if type=="array" then .[] else . end|{Service,State,Health,ExitCode}]'
+for svc in stoa-gateway stoa-gateway-link stoa-gateway-connect; do
+ cid=$("${c[@]}" ps -aq "$svc")
+ if [[ -n "$cid" ]]; then docker inspect --format "$svc {{.Config.Image}} {{if .State.Health}}{{.State.Health.Status}}{{end}}" "$cid"; fi
+done
+ready=$(curl -sS --max-time 7 -o "$out/ready" -w '%{http_code}' http://127.0.0.1:18080/ready 2>/dev/null || true)
+echo "Gateway readiness HTTP ${ready:-unreachable}"
+if [[ $ready == 503 ]] && grep -iq 'tool policy unavailable' "$out/ready"; then echo 'Gateway readiness reason: tool policy unavailable'; fi
+if (( rc != 0 )); then
+  grep -Ei 'unhealthy|failed to start|manifest unknown|no matching manifest|not enough' "$out/full.log" | tail -10 | cut -c1-250 || true
+fi
+echo "CAB-3005 receipt: native amd64 compose=$rc readiness=${ready:-unreachable} ephemeral_tls=yes"
+exit "$rc"

@@ -1,0 +1,1215 @@
+# =============================================================================
+# STOA Platform - Quick Start Docker Compose
+# =============================================================================
+# Launch the full platform in < 5 minutes on 8GB RAM
+#
+# Usage:
+#   cp .env.example .env
+#   docker compose up -d
+#
+# Services:
+#   - postgres:       Database (port 5432)
+#   - redpanda:       Kafka-compatible broker (port 19092)
+#   - keycloak:       Authentication (port 8080) + 5 federation realms
+#   - api:            Control Plane API (port 8000)
+#   - console:        Console UI (port 3000)
+#   - portal:         Developer Portal (port 3002)
+#   - stoa-gateway:   Rust Gateway (port 8081)
+#   - prometheus:     Metrics (port 9090)
+#   - grafana:        Dashboards (port 3001)
+#   - opensearch:     Search engine (port 9200)
+#   - dashboards:     STOA Logs UI (port 5601, via /logs)
+#
+# Optional profiles:
+#   --profile federation:      + openldap (1389) + federation-gateway (9000)
+#   --profile monitoring-oidc: + oauth2-proxy (4180) — requires OIDC setup
+#   --profile seed:            + stoa-seeder (one-shot, SEED_PROFILE=dev|staging|prod)
+#   --profile demo:            + mock-backend (9090) for demo smoke tests
+#
+# Total RAM: ~3.3GB base (+ ~256MB with federation profile)
+# =============================================================================
+
+services:
+  # ==========================================================================
+  # Database
+  # ==========================================================================
+  postgres:
+    image: postgres:15-alpine@sha256:aae6554de426ae1990f1a939ff183a0299146cf7142a6f4c379c3357af9cc2d8
+    container_name: stoa-postgres
+    ports:
+      - "${PORT_DB:-5432}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-stoa}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (set in .env or Vault)}
+      POSTGRES_DB: ${POSTGRES_DB:-stoa_platform}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init/01-init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-stoa} -d ${POSTGRES_DB:-stoa_platform}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Kafka-compatible Broker (Redpanda)
+  # ==========================================================================
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.1.1@sha256:3387a7ac6b2307129032562bf957653de13373a2748f82de7ab588a39d50b88d
+    container_name: stoa-redpanda
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=256M
+      - --overprovisioned
+      - --node-id=0
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr=internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr=internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --mode=dev-container
+    ports:
+      - "${PORT_REDPANDA:-19092}:19092"   # Kafka API (external)
+      - "${PORT_REDPANDA_ADMIN:-9644}:9644"  # Admin API
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  # Create Kafka topics (one-shot)
+  redpanda-init:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.1.1@sha256:3387a7ac6b2307129032562bf957653de13373a2748f82de7ab588a39d50b88d
+    container_name: stoa-redpanda-init
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        rpk topic create stoa.metering --brokers redpanda:9092 -p 3 || true
+        rpk topic create stoa.errors.snapshots --brokers redpanda:9092 -p 1 || true
+        rpk topic create stoa.security.alerts --brokers redpanda:9092 -p 1 || true
+        rpk topic create stoa.chat.tokens_used --brokers redpanda:9092 -p 1 || true
+        echo "Topics created."
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    restart: "no"
+
+  # ==========================================================================
+  # Authentication (Keycloak)
+  # ==========================================================================
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    container_name: stoa-keycloak
+    command: start --import-realm --spi-theme-static-max-age=-1 --spi-theme-cache-themes=false
+    ports:
+      - "127.0.0.1:${PORT_KEYCLOAK:-8080}:8080"
+    environment:
+      # Variables consumed by native Keycloak realm-import substitution.
+      FEDERATION_KEYCLOAK_URL: "${FEDERATION_KEYCLOAK_URL:-http://keycloak:8080}"
+      LDAP_ADMIN_PASSWORD: ${LDAP_ADMIN_PASSWORD:?LDAP_ADMIN_PASSWORD is required}
+      DEMO_DEMO_ORG_ALPHA_DEMO_ALPHA_PASSWORD: ${DEMO_DEMO_ORG_ALPHA_DEMO_ALPHA_PASSWORD:?DEMO_DEMO_ORG_ALPHA_DEMO_ALPHA_PASSWORD is required}
+      DEMO_DEMO_ORG_BETA_DEMO_BETA_PASSWORD: ${DEMO_DEMO_ORG_BETA_DEMO_BETA_PASSWORD:?DEMO_DEMO_ORG_BETA_DEMO_BETA_PASSWORD is required}
+      DEMO_IDP_SOURCE_ALPHA_ALICE_ALPHA_PASSWORD: ${DEMO_IDP_SOURCE_ALPHA_ALICE_ALPHA_PASSWORD:?DEMO_IDP_SOURCE_ALPHA_ALICE_ALPHA_PASSWORD is required}
+      DEMO_IDP_SOURCE_ALPHA_BOB_ALPHA_PASSWORD: ${DEMO_IDP_SOURCE_ALPHA_BOB_ALPHA_PASSWORD:?DEMO_IDP_SOURCE_ALPHA_BOB_ALPHA_PASSWORD is required}
+      DEMO_IDP_SOURCE_BETA_CAROL_BETA_PASSWORD: ${DEMO_IDP_SOURCE_BETA_CAROL_BETA_PASSWORD:?DEMO_IDP_SOURCE_BETA_CAROL_BETA_PASSWORD is required}
+      DEMO_IDP_SOURCE_BETA_DAVE_BETA_PASSWORD: ${DEMO_IDP_SOURCE_BETA_DAVE_BETA_PASSWORD:?DEMO_IDP_SOURCE_BETA_DAVE_BETA_PASSWORD is required}
+      FEDERATION_ALPHA_BROKER_SECRET: ${FEDERATION_ALPHA_BROKER_SECRET:?FEDERATION_ALPHA_BROKER_SECRET is required}
+      FEDERATION_DEMO_CLIENT_SECRET: ${FEDERATION_DEMO_CLIENT_SECRET:?FEDERATION_DEMO_CLIENT_SECRET is required}
+      CONSOLE_ORIGIN: "${CONSOLE_ORIGIN:-http://localhost:3000}"
+      PORTAL_ORIGIN: "${PORTAL_ORIGIN:-http://localhost:3002}"
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?KEYCLOAK_ADMIN_PASSWORD is required (set in .env or Vault)}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?KEYCLOAK_CLIENT_SECRET is required}
+      MCP_KEYCLOAK_CLIENT_SECRET: ${MCP_KEYCLOAK_CLIENT_SECRET:?MCP_KEYCLOAK_CLIENT_SECRET is required}
+      OPENSEARCH_OIDC_CLIENT_SECRET: ${OPENSEARCH_OIDC_CLIENT_SECRET:?OPENSEARCH_OIDC_CLIENT_SECRET is required}
+      IDENTITY_GOVERNANCE_CLIENT_SECRET: ${IDENTITY_GOVERNANCE_CLIENT_SECRET:?IDENTITY_GOVERNANCE_CLIENT_SECRET is required}
+      OAUTH2_PROXY_CLIENT_SECRET: ${OAUTH2_PROXY_CLIENT_SECRET:?OAUTH2_PROXY_CLIENT_SECRET is required}
+      E2E_DPOP_CLIENT_SECRET: ${E2E_DPOP_CLIENT_SECRET:?E2E_DPOP_CLIENT_SECRET is required}
+      KC_HEALTH_ENABLED: "true"
+      KC_METRICS_ENABLED: "true"
+      KC_HTTP_ENABLED: "true"
+      KC_HTTP_RELATIVE_PATH: /
+      # Fixed public address (hostname v2): every token carries
+      # iss=http://localhost:<PORT_KEYCLOAK>/realms/<realm>, whatever Host the
+      # request used. Backchannel URLs (token_endpoint, jwks_uri) still follow
+      # the request Host, so in-network callers keep using http://keycloak:8080.
+      KC_HOSTNAME: http://localhost:${PORT_KEYCLOAK:-8080}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HOSTNAME_STRICT: "false"
+      KC_PROXY_HEADERS: "xforwarded"
+      # Public issuer substituted into the federation realm import (brokered
+      # tokens from idp-source-alpha carry this issuer).
+      KEYCLOAK_PUBLIC_URL: http://localhost:${PORT_KEYCLOAK:-8080}
+      # PostgreSQL dedicated database (CAB-1955)
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/${KC_DB_NAME:-keycloak}
+      KC_DB_USERNAME: ${POSTGRES_USER:-stoa}
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (set in .env or Vault)}
+      # Phase 2: Allow iframe embedding in Console (CAB-1108)
+      KC_SPI_X_FRAME_OPTIONS: ""
+      KC_SPI_CONTENT_SECURITY_POLICY: "frame-ancestors 'self' http://localhost:* https://console.gostoa.dev"
+      # Clustering — Infinispan distributed cache (CAB-1956)
+      # Enables session replication across replicas.
+      # Test: docker compose up --scale keycloak=2
+      KC_CACHE: "ispn"
+      # FAPI 2.0: token exchange + DPoP + PAR (CAB-1733)
+      KC_FEATURES: "token-exchange,dpop,par,admin-fine-grained-authz"
+    volumes:
+      # Main STOA realm
+      - ./init/keycloak-realm.json:/opt/keycloak/data/import/stoa-realm.json:ro
+      # Federation realms (ADR-026): 2 IdP sources + 3 tenant orgs
+      - ../demo-federation/keycloak/idp-source-alpha.json:/opt/keycloak/data/import/idp-source-alpha-realm.json:ro
+      - ../demo-federation/keycloak/idp-source-beta.json:/opt/keycloak/data/import/idp-source-beta-realm.json:ro
+      - ../demo-federation/keycloak/demo-org-alpha.json:/opt/keycloak/data/import/demo-org-alpha-realm.json:ro
+      - ../demo-federation/keycloak/demo-org-beta.json:/opt/keycloak/data/import/demo-org-beta-realm.json:ro
+      - ../demo-federation/keycloak/demo-org-gamma.json:/opt/keycloak/data/import/demo-org-gamma-realm.json:ro
+      # Theme
+      - ../../keycloak/themes/stoa:/opt/keycloak/themes/stoa:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/9000 && echo -e 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && timeout 1 cat <&3 | grep -q '200'"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Database Migrations (one-shot)
+  # ==========================================================================
+  db-migrate:
+    build:
+      context: ../../control-plane-api
+      dockerfile: Dockerfile
+    container_name: stoa-db-migrate
+    entrypoint: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-stoa}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (set in .env or Vault)}@postgres:5432/${POSTGRES_DB:-stoa_platform}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    restart: "no"
+
+  # ==========================================================================
+  # Control Plane API
+  # ==========================================================================
+  control-plane-api:
+    build:
+      context: ../../control-plane-api
+      dockerfile: Dockerfile
+    container_name: stoa-api
+    ports:
+      - "${PORT_API:-8000}:8000"
+    environment:
+      # Database
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-stoa}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (set in .env or Vault)}@postgres:5432/${POSTGRES_DB:-stoa_platform}
+      # Keycloak: KEYCLOAK_URL is the public issuer found in browser tokens;
+      # KEYCLOAK_INTERNAL_URL is used for backend-to-Keycloak calls.
+      # The keycloak service fixes the issuer with KC_HOSTNAME, so tokens
+      # requested through http://keycloak:8080 also carry the public issuer and
+      # are accepted. Remaining limit: the public address is always
+      # localhost:<PORT_KEYCLOAK>, and changing PORT_KEYCLOAK changes the issuer
+      # (tokens issued before the change are rejected).
+      # Checked by test/test-compose-issuer.sh (live mode).
+      KEYCLOAK_URL: http://localhost:${PORT_KEYCLOAK:-8080}
+      KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      KEYCLOAK_REALM: stoa
+      KEYCLOAK_CLIENT_ID: control-plane-api
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?KEYCLOAK_CLIENT_SECRET is required}
+      KEYCLOAK_VERIFY_SSL: "false"
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?KEYCLOAK_ADMIN_PASSWORD is required (set in .env or Vault)}
+      # Demo/dev only: requires X-Demo-Mode: true on each request and is rejected in production.
+      STOA_DISABLE_AUTH: "${STOA_DISABLE_AUTH:-false}"
+      # Observability (Prometheus + Loki + Tempo for Usage/Call Flow Dashboard)
+      PROMETHEUS_INTERNAL_URL: http://prometheus:9090
+      LOKI_INTERNAL_URL: http://loki:3100
+      LOKI_SERVICE_LABEL: service
+      TEMPO_INTERNAL_URL: http://tempo:3200
+      # CORS
+      CORS_ORIGINS: http://localhost:${PORT_CONSOLE:-3000},http://localhost:${PORT_PORTAL:-3002},http://console.stoa.local,http://portal.stoa.local
+      SIGNUP_MODE: ${SIGNUP_MODE:-invite}
+      SIGNUP_INVITE_CODES: ${SIGNUP_INVITE_CODES:-}
+      # Logging
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: text
+      ENVIRONMENT: development
+      # Local dev: override environment endpoints so Portal/Console don't redirect to prod
+      STOA_ENVIRONMENTS: '[{"name":"dev","label":"Development","mode":"full","color":"#22c55e","endpoints":{"api_url":"http://localhost:${PORT_API:-8000}","keycloak_url":"http://localhost:${PORT_KEYCLOAK:-8080}","keycloak_realm":"stoa","mcp_url":"http://localhost:${PORT_GATEWAY:-8081}"},"is_current":true}]'
+      # Kafka (Redpanda)
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_ENABLED: "true"
+      # Disable optional integrations not available in quick start
+      OPENSEARCH_HOST: https://opensearch:9200
+      OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD:?OPENSEARCH_ADMIN_PASSWORD is required}
+      OPENSEARCH_VERIFY_CERTS: "false"
+      GITLAB_URL: ""
+      ENABLE_DEPLOYMENT_WORKER: "false"
+      ENABLE_SNAPSHOT_CONSUMER: "false"
+      # Gateway registration (ADR-028) — shared key for local dev
+      GATEWAY_API_KEYS: "${GATEWAY_API_KEY:?GATEWAY_API_KEY is required}"
+      # MCP Gateway URL (base URL — used for REST proxy and Streamable HTTP tool sync)
+      MCP_GATEWAY_URL: http://stoa-gateway:8080
+      # Chat Assistant (CAB-286)
+      CHAT_ENABLED: "true"
+      CHAT_PROVIDER_API_KEY: "${CHAT_PROVIDER_API_KEY:-}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Console UI
+  # ==========================================================================
+  control-plane-ui:
+    build:
+      context: ../../
+      dockerfile: control-plane-ui/Dockerfile
+    container_name: stoa-console
+    ports:
+      - "${PORT_CONSOLE:-3000}:8080"
+    environment:
+      VITE_KEYCLOAK_URL: http://localhost:${PORT_KEYCLOAK:-8080}
+      VITE_KEYCLOAK_REALM: stoa
+      VITE_KEYCLOAK_CLIENT_ID: control-plane-ui
+      VITE_API_URL: http://localhost:${PORT_API:-8000}
+      VITE_MCP_GATEWAY_URL: http://localhost:${PORT_GATEWAY:-8081}
+      VITE_PORTAL_URL: http://localhost:${PORT_PORTAL:-3002}
+    depends_on:
+      control-plane-api:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Developer Portal
+  # ==========================================================================
+  portal:
+    build:
+      context: ../../
+      dockerfile: portal/Dockerfile
+      args:
+        VITE_BASE_DOMAIN: localhost
+        VITE_ENVIRONMENT: development
+        VITE_API_URL: http://localhost:${PORT_API:-8000}
+        VITE_KEYCLOAK_URL: http://localhost:${PORT_KEYCLOAK:-8080}
+        VITE_CONSOLE_URL: http://localhost:${PORT_CONSOLE:-3000}
+        VITE_MCP_URL: http://localhost:${PORT_GATEWAY:-8081}
+    container_name: stoa-portal
+    ports:
+      - "${PORT_PORTAL:-3002}:8080"
+    environment:
+      VITE_BASE_DOMAIN: localhost
+      VITE_ENVIRONMENT: development
+      VITE_API_URL: http://localhost:${PORT_API:-8000}
+      VITE_KEYCLOAK_URL: http://localhost:${PORT_KEYCLOAK:-8080}
+      VITE_KEYCLOAK_REALM: stoa
+      VITE_KEYCLOAK_CLIENT_ID: stoa-portal
+      VITE_CONSOLE_URL: http://localhost:${PORT_CONSOLE:-3000}
+      VITE_MCP_URL: http://localhost:${PORT_GATEWAY:-8081}
+      VITE_DOCS_URL: ${VITE_DOCS_URL:-}
+      VITE_PORTAL_MODE: ${VITE_PORTAL_MODE:-}
+      VITE_TEST_GATEWAY_URL: ${VITE_TEST_GATEWAY_URL:-}
+      VITE_GRAFANA_URL: ${VITE_GRAFANA_URL:-}
+    depends_on:
+      control-plane-api:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Rust Gateway (basic mode)
+  # ==========================================================================
+  stoa-gateway:
+    build:
+      context: ../../stoa-gateway
+      dockerfile: Dockerfile
+      target: runtime-debian  # healthcheck runs curl in the container
+    container_name: stoa-gateway
+    ports:
+      - "${PORT_GATEWAY:-8081}:8080"
+    environment:
+      STOA_PORT: "8080"
+      STOA_HOST: "0.0.0.0"
+      STOA_CONTROL_PLANE_URL: http://control-plane-api:8000
+      # Public issuer (browser tokens) vs in-network discovery and JWKS URL.
+      # Keycloak fixes the issuer (KC_HOSTNAME), so tokens issued through
+      # http://keycloak:8080 (the /oauth/token proxy, service tokens) carry the
+      # public issuer and are accepted. See control-plane-api for the
+      # remaining PORT_KEYCLOAK limit.
+      STOA_KEYCLOAK_URL: http://localhost:${PORT_KEYCLOAK:-8080}
+      STOA_KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      STOA_KEYCLOAK_REALM: stoa
+      STOA_KEYCLOAK_CLIENT_ID: stoa-gateway
+      STOA_LOG_LEVEL: ${LOG_LEVEL:-info}
+      STOA_LOG_FORMAT: json
+      STOA_GATEWAY_MODE: edge-mcp
+      STOA_AUTO_REGISTER: "${STOA_AUTO_REGISTER:-false}"
+      STOA_INSTANCE_NAME: "${GATEWAY_ID:-gateway-demo}"
+      STOA_ENVIRONMENT: "dev"
+      STOA_POLICY_BOOT_TENANTS: ${DEMO_TENANT_ID:-demo-tenant}
+      STOA_CONTROL_PLANE_API_KEY: "${GATEWAY_API_KEY:?GATEWAY_API_KEY is required}"
+      STOA_ADMIN_API_TOKEN: "${GATEWAY_ADMIN_TOKEN:-local-dev-key}"
+      STOA_ROUTE_RELOAD_ENABLED: "${STOA_ROUTE_RELOAD_ENABLED:-true}"
+      STOA_ROUTE_RELOAD_INTERVAL_SECS: "${STOA_ROUTE_RELOAD_INTERVAL_SECS:-2}"
+      # Kafka metering (Redpanda)
+      STOA_KAFKA_ENABLED: "true"
+      STOA_KAFKA_BROKERS: redpanda:9092
+      STOA_KAFKA_METERING_TOPIC: stoa.metering
+      STOA_KAFKA_ERRORS_TOPIC: stoa.errors.snapshots
+      # OpenTelemetry tracing (Data Prepper → OpenSearch)
+      STOA_OTEL_ENDPOINT: http://data-prepper:4317
+      STOA_OTEL_ENABLED: "true"
+      STOA_OTEL_SAMPLE_RATE: "1.0"
+      # Guardrails (CAB-707, CAB-1337, CAB-1761)
+      STOA_GUARDRAILS_PII_ENABLED: "true"
+      STOA_GUARDRAILS_PII_REDACT: "true"
+      STOA_GUARDRAILS_INJECTION_ENABLED: "true"
+      STOA_GUARDRAILS_CONTENT_FILTER_ENABLED: "true"
+      STOA_PROMPT_GUARD_ENABLED: "true"
+    depends_on:
+      control-plane-api:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # STOA Gateway — Link/Sidecar Mode (policy enforcement for legacy backends)
+  # ==========================================================================
+  stoa-gateway-link:
+    build:
+      context: ../../stoa-gateway
+      dockerfile: Dockerfile
+      target: runtime-debian  # healthcheck runs curl in the container
+    container_name: stoa-gateway-link
+    environment:
+      STOA_PORT: "8081"
+      STOA_HOST: "0.0.0.0"
+      STOA_GATEWAY_MODE: sidecar
+      STOA_LOG_LEVEL: ${LOG_LEVEL:-info}
+      STOA_LOG_FORMAT: json
+      STOA_AUTO_REGISTER: "false"
+      STOA_K8S_ENABLED: "false"
+      STOA_KAFKA_ENABLED: "true"
+      STOA_KAFKA_BROKERS: redpanda:9092
+      STOA_KAFKA_METERING_TOPIC: stoa.metering
+      STOA_KAFKA_ERRORS_TOPIC: stoa.errors.snapshots
+      STOA_OTEL_ENDPOINT: http://data-prepper:4317
+      STOA_OTEL_ENABLED: "true"
+      STOA_OTEL_SAMPLE_RATE: "1.0"
+      STOA_POLICY_ENABLED: "false"
+      STOA_ZOMBIE_DETECTION_ENABLED: "false"
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  # --------------------------------------------------------------------------
+  # Link Mock Backend — fake webMethods with 3 JSON endpoints
+  # --------------------------------------------------------------------------
+  link-backend:
+    image: nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00
+    container_name: stoa-link-backend
+    volumes:
+      - ./sidecar/webmethods-mock/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  # --------------------------------------------------------------------------
+  # Link Proxy — nginx auth_request to STOA Gateway sidecar
+  # --------------------------------------------------------------------------
+  link-proxy:
+    image: nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00
+    container_name: stoa-link-proxy
+    ports:
+      - "${PORT_LINK_PROXY:-8082}:8080"
+    volumes:
+      - ./config/link-proxy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      stoa-gateway-link:
+        condition: service_healthy
+      link-backend:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  # ==========================================================================
+  # STOA Gateway — Connect Mode (third-party gateway bridge simulation)
+  # ==========================================================================
+  stoa-gateway-connect:
+    build:
+      context: ../../stoa-gateway
+      dockerfile: Dockerfile
+      target: runtime-debian  # healthcheck runs curl in the container
+    container_name: stoa-gateway-connect
+    environment:
+      STOA_PORT: "8083"
+      STOA_HOST: "0.0.0.0"
+      STOA_GATEWAY_MODE: edge-mcp
+      STOA_LOG_LEVEL: ${LOG_LEVEL:-info}
+      STOA_LOG_FORMAT: json
+      STOA_AUTO_REGISTER: "false"
+      STOA_ADMIN_API_TOKEN: "${GATEWAY_ADMIN_TOKEN:-local-dev-key}"
+      STOA_K8S_ENABLED: "false"
+      STOA_KAFKA_ENABLED: "true"
+      STOA_KAFKA_BROKERS: redpanda:9092
+      STOA_KAFKA_METERING_TOPIC: stoa.metering
+      STOA_KAFKA_ERRORS_TOPIC: stoa.errors.snapshots
+      STOA_OTEL_ENDPOINT: http://data-prepper:4317
+      STOA_OTEL_ENABLED: "true"
+      STOA_OTEL_SAMPLE_RATE: "1.0"
+      STOA_POLICY_ENABLED: "false"
+      STOA_ZOMBIE_DETECTION_ENABLED: "false"
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8083/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  # --------------------------------------------------------------------------
+  # Connect Proxy — reverse proxy simulating a third-party gateway
+  # --------------------------------------------------------------------------
+  connect-proxy:
+    image: nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00
+    container_name: stoa-connect-proxy
+    ports:
+      - "${PORT_CONNECT_PROXY:-8083}:8080"
+    volumes:
+      - ./config/connect-proxy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      stoa-gateway-connect:
+        condition: service_healthy
+      echo-backend:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Demo Mock Backend — stable target for demo smoke AT-0/AT-4
+  # ==========================================================================
+  mock-backend:
+    image: nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00
+    container_name: stoa-mock-backend
+    profiles:
+      - demo
+    ports:
+      - "${PORT_MOCK_BACKEND:-9090}:9090"
+    volumes:
+      - ./config/mock-backend/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:9090/ping || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Echo Backend — returns 200 JSON for any request (traffic seeder target)
+  # ==========================================================================
+  echo-backend:
+    image: nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00
+    container_name: stoa-echo-backend
+    volumes:
+      - ./config/echo/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8888/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Traffic Seeder — generates multi-auth API traffic for observability demos
+  # ==========================================================================
+  traffic-seeder:
+    image: python:3.11-slim@sha256:65bd3d9f1d7fa268dd1909973ba7eb4bdf41f6dcf2cfbe76ba9528b170f3fd79
+    container_name: stoa-traffic-seeder
+    entrypoint: ["/bin/bash", "/app/docker-entrypoint.sh"]
+    working_dir: /app
+    environment:
+      GATEWAY_URL: http://stoa-gateway:8080
+      SIDECAR_URL: http://link-proxy:8080
+      CONNECT_URL: http://stoa-gateway-connect:8083
+      ADMIN_TOKEN: "${GATEWAY_ADMIN_TOKEN:-local-dev-key}"
+      # In-network token URL: Keycloak fixes the issuer (KC_HOSTNAME), so these
+      # tokens carry the public issuer and the gateway accepts them.
+      KC_TOKEN_URL: http://keycloak:8080/realms/stoa/protocol/openid-connect/token
+      KC_CLIENT_ID: control-plane-ui
+      KC_CLIENT_SECRET: ${E2E_DPOP_CLIENT_SECRET:?E2E_DPOP_CLIENT_SECRET is required}
+      ECHO_BACKEND: http://echo-backend:8888
+      SEEDER_MODE: k8s
+      DURATION: "300"
+      TENANTS: "oasis,high-five,default"
+    volumes:
+      - ../../scripts/traffic/docker-entrypoint.sh:/app/docker-entrypoint.sh:ro
+      - ../../scripts/traffic/realistic-seeder.py:/app/realistic-seeder.py:ro
+      - ../../scripts/traffic/auth_helpers.py:/app/scripts/traffic/auth_helpers.py:ro
+      - ../../scripts/traffic/scenarios.py:/app/scripts/traffic/scenarios.py:ro
+    depends_on:
+      stoa-gateway:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      echo-backend:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Reverse Proxy (nginx) - CAB-1108 Phase 3 + CAB-1114
+  # ==========================================================================
+  nginx:
+    image: nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00
+    container_name: stoa-proxy
+    ports:
+      - "${PORT_PROXY:-80}:80"
+    volumes:
+      - ./config/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - control-plane-ui
+      - control-plane-api
+      - portal
+      - stoa-gateway
+      - grafana
+      - keycloak
+      - opensearch-dashboards
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # ==========================================================================
+  # OpenSearch Security Init (one-shot, runs BEFORE OpenSearch)
+  # Generates bcrypt hashes from env vars so internal_users.yml has real creds.
+  # ==========================================================================
+  opensearch-security-init:
+    image: opensearchproject/opensearch:2.11.0@sha256:2f49c399988df5c9a3b25a05ec78ea75ac4b39ae76e1d2609f94a653224bb24b
+    container_name: stoa-opensearch-security-init
+    user: "0:0"
+    entrypoint: ["sh", "/init/generate-opensearch-hashes.sh"]
+    environment:
+      - OPENSEARCH_ADMIN_PASSWORD=${OPENSEARCH_ADMIN_PASSWORD:?OPENSEARCH_ADMIN_PASSWORD is required (set in .env or Vault)}
+      - OPENSEARCH_DASHBOARDS_PASSWORD=${OPENSEARCH_DASHBOARDS_PASSWORD:?OPENSEARCH_DASHBOARDS_PASSWORD is required}
+      - OPENSEARCH_LOGWRITER_PASSWORD=${OPENSEARCH_LOGWRITER_PASSWORD:?OPENSEARCH_LOGWRITER_PASSWORD is required}
+    volumes:
+      - ./init/generate-opensearch-hashes.sh:/init/generate-opensearch-hashes.sh:ro
+      - ./config/opensearch/security:/input/security:ro
+      - opensearch-security:/output/security
+    restart: "no"
+
+  # ==========================================================================
+  # OpenSearch (Search Engine) - CAB-1114 Phase 1+3
+  # Phase 3: Security plugin enabled with TLS + OIDC via Keycloak
+  # ==========================================================================
+  opensearch:
+    image: opensearchproject/opensearch:2.11.0@sha256:2f49c399988df5c9a3b25a05ec78ea75ac4b39ae76e1d2609f94a653224bb24b
+    container_name: stoa-opensearch
+    ports:
+      - "${PORT_OPENSEARCH:-9200}:9200"
+    extra_hosts:
+      - "localhost:host-gateway"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+      - ./config/opensearch/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro
+      - opensearch-security:/usr/share/opensearch/config/opensearch-security:ro
+      - ./config/opensearch/certs/esnode.pem:/usr/share/opensearch/config/esnode.pem:ro
+      - ./config/opensearch/certs/esnode-key.pem:/usr/share/opensearch/config/esnode-key.pem:ro
+      - ./config/opensearch/certs/root-ca.pem:/usr/share/opensearch/config/root-ca.pem:ro
+      - ./config/opensearch/certs/kirk.pem:/usr/share/opensearch/config/kirk.pem:ro
+      - ./config/opensearch/certs/kirk-key.pem:/usr/share/opensearch/config/kirk-key.pem:ro
+    depends_on:
+      opensearch-security-init:
+        condition: service_completed_successfully
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sfk https://localhost:9200/_cluster/health -u admin:$${OPENSEARCH_ADMIN_PASSWORD} || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 45s
+    environment:
+      - OPENSEARCH_ADMIN_PASSWORD=${OPENSEARCH_ADMIN_PASSWORD:?OPENSEARCH_ADMIN_PASSWORD is required}
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+      - DISABLE_INSTALL_DEMO_CONFIG=true
+    restart: unless-stopped
+
+  # ==========================================================================
+  # OpenSearch Dashboards (STOA Logs UI) - CAB-1114 Phase 1+3
+  # Phase 3: OIDC via Keycloak + multi-tenancy
+  # ==========================================================================
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards:2.11.0@sha256:71355fc2e4dd0b37107971ea632cd280a62364f5f81e6772986380b4acd3ccc6
+    container_name: stoa-opensearch-dashboards
+    ports:
+      - "${PORT_OPENSEARCH_DASHBOARDS:-5601}:5601"
+    environment:
+      - OPENSEARCH_HOSTS=["https://opensearch:9200"]
+      # Secrets injected here (NOT in opensearch_dashboards.yml) — sourced from .env / Vault
+      - OPENSEARCH_PASSWORD=${OPENSEARCH_DASHBOARDS_PASSWORD:?OPENSEARCH_DASHBOARDS_PASSWORD is required}
+      - OPENSEARCH_SECURITY_OPENID_CLIENT_SECRET=${OPENSEARCH_OIDC_CLIENT_SECRET:?OPENSEARCH_OIDC_CLIENT_SECRET is required}
+    extra_hosts:
+      - "localhost:host-gateway"
+    volumes:
+      - ./config/opensearch-dashboards/opensearch_dashboards.yml:/usr/share/opensearch-dashboards/config/opensearch_dashboards.yml:ro
+      - ./config/opensearch-dashboards/img/stoa-logo-mark.svg:/usr/share/opensearch-dashboards/assets/stoa-logo-mark.svg:ro
+      - ./config/opensearch-dashboards/img/stoa-favicon.svg:/usr/share/opensearch-dashboards/assets/stoa-favicon.svg:ro
+    depends_on:
+      opensearch:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -so /dev/null -w '%{http_code}' http://localhost:5601/logs/api/status | grep -qE '200|401' || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 60s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # OpenSearch Init (one-shot) - CAB-1114 Phase 1+3
+  # Phase 3: Uses opensearch image for securityadmin.sh + authenticated curl
+  # ==========================================================================
+  opensearch-init:
+    image: opensearchproject/opensearch:2.11.0@sha256:2f49c399988df5c9a3b25a05ec78ea75ac4b39ae76e1d2609f94a653224bb24b
+    container_name: stoa-opensearch-init
+    entrypoint: ["sh", "/init/init-opensearch.sh"]
+    environment:
+      - OPENSEARCH_ADMIN_USER=admin
+      - OPENSEARCH_ADMIN_PASSWORD=${OPENSEARCH_ADMIN_PASSWORD:?OPENSEARCH_ADMIN_PASSWORD is required}
+    volumes:
+      - ./init/init-opensearch.sh:/init/init-opensearch.sh:ro
+      - ../opensearch/pipelines/stoa-rgpd-redaction.json:/init/stoa-rgpd-redaction.json:ro
+      - opensearch-security:/init/security:ro
+      - ./config/opensearch/certs/root-ca.pem:/init/certs/root-ca.pem:ro
+      - ./config/opensearch/certs/kirk.pem:/init/certs/kirk.pem:ro
+      - ./config/opensearch/certs/kirk-key.pem:/init/certs/kirk-key.pem:ro
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    restart: "no"
+
+  # ==========================================================================
+  # Prometheus (Metrics)
+  # ==========================================================================
+  prometheus:
+    image: prom/prometheus:v2.48.0@sha256:b440bc0e8aa5bab44a782952c09516b6a50f9d7b2325c1ffafac7bc833298e2e
+    container_name: stoa-prometheus
+    ports:
+      - "${PORT_PROMETHEUS:-9090}:9090"
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+      - "--web.enable-remote-write-receiver"
+      - "--storage.tsdb.retention.time=7d"
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Data Prepper (OTLP Collector → OpenSearch) — CAB-1976
+  # Receives OTLP gRPC from stoa-gateway, writes traces to OpenSearch
+  # otel-v1-apm-span-* indices. Tempo receives spans via metrics-generator only.
+  # ==========================================================================
+  data-prepper:
+    image: opensearchproject/data-prepper:2.6.2@sha256:863bdfe8afa1272bf9c15f1f6cd881a77edaecc9096ea776ac9fcc05be6997ae
+    container_name: stoa-data-prepper
+    ports:
+      - "${PORT_DATA_PREPPER_GRPC:-4320}:4317"
+      - "${PORT_DATA_PREPPER_HTTP:-4321}:4318"
+    volumes:
+      - ./config/data-prepper/entrypoint.sh:/usr/share/data-prepper/entrypoint.sh:ro
+      - ./config/data-prepper/data-prepper-config.yaml:/usr/share/data-prepper/config/data-prepper-config.yaml:ro
+    environment:
+      OPENSEARCH_USER: ${OPENSEARCH_USER:-admin}
+      OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:?OPENSEARCH_PASSWORD is required}
+    entrypoint: ["/bin/bash", "/usr/share/data-prepper/entrypoint.sh"]
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4900/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 45s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Tempo (Distributed Tracing) — CAB-1975
+  # Receives OTLP spans via Data Prepper fan-out for metrics_generator only.
+  # ==========================================================================
+  tempo:
+    image: grafana/tempo:2.3.1@sha256:1c6fb7c74831474f82c9bde218c84b61e5269b676e6505e7dc3c1862dae9b5cc
+    container_name: stoa-tempo
+    ports:
+      - "${PORT_TEMPO:-3200}:3200"    # Tempo API
+      - "${PORT_OTLP_GRPC:-4317}:4317"  # OTLP gRPC receiver
+      - "${PORT_OTLP_HTTP:-4318}:4318"  # OTLP HTTP receiver
+    volumes:
+      - ./config/tempo/tempo-config.yml:/etc/tempo/tempo.yml:ro
+      - tempo-data:/var/tempo
+    command:
+      - "-config.file=/etc/tempo/tempo.yml"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3200/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Grafana (Dashboards)
+  # ==========================================================================
+  grafana:
+    image: grafana/grafana:10.2.2@sha256:e3e9c2b5776fe3657f4954dfa91579224f98a0316f51d431989b15425e95530f
+    container_name: stoa-grafana
+    ports:
+      - "${PORT_GRAFANA:-3001}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD:?OPENSEARCH_ADMIN_PASSWORD is required}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?GRAFANA_PASSWORD is required}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/stoa-overview.json
+      # STOA Branding (CAB-1108)
+      GF_APP_TITLE: "STOA Observability"
+      GF_USERS_HIDE_VERSION: "true"
+      # Phase 2: Allow iframe embedding in Console
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+      # Phase 3: Sub-path serving for reverse proxy
+      GF_SERVER_ROOT_URL: "http://localhost:${PORT_GRAFANA:-3001}/"
+      GF_SERVER_SERVE_FROM_SUB_PATH: "false"
+      # Phase 6B: OIDC via Keycloak (CAB-1103)
+      GF_AUTH_GENERIC_OAUTH_ENABLED: "true"
+      GF_AUTH_GENERIC_OAUTH_NAME: "STOA SSO"
+      GF_AUTH_GENERIC_OAUTH_CLIENT_ID: "stoa-observability"
+      GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET: "${GRAFANA_OIDC_CLIENT_SECRET}"
+      GF_AUTH_GENERIC_OAUTH_SCOPES: "openid profile email"
+      GF_AUTH_GENERIC_OAUTH_AUTH_URL: "http://localhost:${PORT_KEYCLOAK:-8080}/realms/stoa/protocol/openid-connect/auth"
+      GF_AUTH_GENERIC_OAUTH_TOKEN_URL: "http://keycloak:8080/realms/stoa/protocol/openid-connect/token"
+      GF_AUTH_GENERIC_OAUTH_API_URL: "http://keycloak:8080/realms/stoa/protocol/openid-connect/userinfo"
+      GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: "contains(realm_access.roles[*], 'cpi-admin') && 'Admin' || 'Viewer'"
+      GF_AUTH_GENERIC_OAUTH_ALLOW_SIGN_UP: "true"
+      GF_AUTH_GENERIC_OAUTH_ALLOW_ASSIGN_GRAFANA_ADMIN: "true"
+      GF_AUTH_GENERIC_OAUTH_AUTO_LOGIN: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ../grafana/dashboards:/var/lib/grafana/dashboards-analytics:ro
+      - ./config/grafana/img/stoa-logo-navbar.svg:/usr/share/grafana/public/img/grafana_icon.svg:ro
+      - ./config/grafana/img/fav32.png:/usr/share/grafana/public/img/fav32.png:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+      - loki
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # oauth2-proxy for Prometheus — CAB-1103 Phase 6B
+  # Requires OIDC setup: deploy/scripts/setup-observability-oidc.sh
+  # ==========================================================================
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.6.0@sha256:dcb6ff8dd21bf3058f6a22c6fa385fa5b897a9cd3914c88a2cc2bb0a85f8065d
+    container_name: stoa-oauth2-proxy
+    profiles: ["monitoring-oidc"]
+    ports:
+      - "${PORT_OAUTH2_PROXY:-4180}:4180"
+    environment:
+      OAUTH2_PROXY_PROVIDER: "keycloak-oidc"
+      OAUTH2_PROXY_CLIENT_ID: "stoa-observability"
+      OAUTH2_PROXY_CLIENT_SECRET: "${OAUTH2_PROXY_CLIENT_SECRET}"
+      OAUTH2_PROXY_OIDC_ISSUER_URL: "http://keycloak:8080/realms/stoa"
+      OAUTH2_PROXY_REDIRECT_URL: "http://localhost/prometheus/oauth2/callback"
+      OAUTH2_PROXY_UPSTREAMS: "http://prometheus:9090"
+      OAUTH2_PROXY_HTTP_ADDRESS: "0.0.0.0:4180"
+      OAUTH2_PROXY_COOKIE_SECRET: "${OAUTH2_PROXY_COOKIE_SECRET}"
+      OAUTH2_PROXY_COOKIE_SECURE: "false"
+      OAUTH2_PROXY_COOKIE_NAME: "_stoa_prometheus_oauth2"
+      OAUTH2_PROXY_EMAIL_DOMAINS: "*"
+      OAUTH2_PROXY_SCOPE: "openid profile email"
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+      OAUTH2_PROXY_PASS_ACCESS_TOKEN: "true"
+      OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER: "true"
+      OAUTH2_PROXY_SSL_INSECURE_SKIP_VERIFY: "true"
+      OAUTH2_PROXY_INSECURE_OIDC_SKIP_ISSUER_VERIFICATION: "true"
+      OAUTH2_PROXY_PROXY_PREFIX: "/prometheus/oauth2"
+    depends_on:
+      - prometheus
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:4180/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # AlertManager — CAB-1103 Phase 6B
+  # ==========================================================================
+  alertmanager:
+    image: prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5
+    container_name: stoa-alertmanager
+    ports:
+      - "${PORT_ALERTMANAGER:-9093}:9093"
+    volumes:
+      - ./config/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+      - "--web.external-url=http://localhost/alertmanager"
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9093/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Loki (Log Aggregation)
+  # ==========================================================================
+  loki:
+    image: grafana/loki:2.9.3@sha256:eb92f1a439171542fd718f929fad38c917b3cad15ec830ba4742e2ba5ab03313
+    container_name: stoa-loki
+    ports:
+      - "${PORT_LOKI:-3100}:3100"
+    volumes:
+      - ./config/loki/loki-config.yml:/etc/loki/local-config.yaml:ro
+      - loki-data:/loki
+    command: -config.file=/etc/loki/local-config.yaml
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3100/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Promtail (Log Shipping)
+  # ==========================================================================
+  promtail:
+    image: grafana/promtail:2.9.3@sha256:b338a29de45ef8ffa96f882f3a36306b1e61262b2a560ff523e0e2633cccbbc4
+    container_name: stoa-promtail
+    volumes:
+      - ./config/promtail/promtail-config.yml:/etc/promtail/config.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    command: -config.file=/etc/promtail/config.yml
+    depends_on:
+      - loki
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:9080/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ==========================================================================
+  # OpenBao Agent — Secret Injection Sidecar (VPS simulation)
+  # Renders secrets from the K3s OpenBao server (Vault API, ADR-075) into a
+  # shared volume for CP API / Gateway. `bao agent` reads the Vault Agent
+  # configuration and templates in config/vault-agent/ unchanged.
+  # Prerequisites: OpenBao on K3s + port-forward (setup-vault-local.sh)
+  # ==========================================================================
+  # Named volumes start root-owned; the agent runs as the image's openbao user
+  # (uid 100, gid 1000) and writes its token and rendered files there.
+  vault-agent-init:
+    image: openbao/openbao:2.7.2@sha256:5046911075e137e154ce49ab051502f4ec7cf367d484ae4a4dce665d9b90561f
+    profiles: ["vault"]
+    user: "0:0"
+    entrypoint: ["chown", "100:1000", "/vault/rendered", "/vault/token"]
+    network_mode: none
+    volumes:
+      - vault-agent-rendered:/vault/rendered
+      - vault-agent-token:/vault/token
+    restart: "no"
+
+  vault-agent:
+    image: openbao/openbao:2.7.2@sha256:5046911075e137e154ce49ab051502f4ec7cf367d484ae4a4dce665d9b90561f
+    container_name: stoa-vault-agent
+    profiles: ["vault"]
+    command: ["bao", "agent", "-config=/vault/config/vault-agent.hcl"]
+    environment:
+      # Overrides the address in vault-agent.hcl (log level is set there too).
+      BAO_ADDR: "http://host.docker.internal:8200"
+    depends_on:
+      vault-agent-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./config/vault-agent/vault-agent.hcl:/vault/config/vault-agent.hcl:ro
+      - ./config/vault-agent/templates:/vault/templates:ro
+      - vault-agent-rendered:/vault/rendered
+      - vault-agent-creds:/vault/creds:ro
+      - vault-agent-token:/vault/token
+    mem_limit: 64m
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "test", "-f", "/vault/token/agent-token"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # OpenLDAP - Identity source for gamma org (ADR-026 Federation)
+  # ==========================================================================
+  openldap:
+    image: osixia/openldap:1.5.0@sha256:18742e9c449c9c1afe129d3f2f3ee15fb34cc43e5f940a20f3399728f41d7c28
+    container_name: stoa-federation-ldap
+    profiles: ["federation"]
+    ports:
+      - "${PORT_LDAP:-1389}:389"
+    command: ["--copy-service"]
+    environment:
+      LDAP_ORGANISATION: "Demo Org Gamma"
+      LDAP_DOMAIN: "demo.stoa"
+      LDAP_ADMIN_PASSWORD: "${LDAP_ADMIN_PASSWORD:?LDAP_ADMIN_PASSWORD is required}"
+    volumes:
+      - ../demo-federation/openldap:/container/service/slapd/assets/config/bootstrap/ldif/custom:ro
+      - ../demo-federation/openldap:/ldif-seed:ro
+      - ldap-data:/var/lib/ldap
+      - ldap-config:/etc/ldap/slapd.d
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "ldapsearch", "-x", "-H", "ldap://localhost:389", "-b", "", "-s", "base", "namingContexts"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Federation Gateway - JWT issuer/audience isolation validator (ADR-026)
+  # Proves cross-realm token isolation: tokens from realm A are rejected
+  # when accessing resources in realm B.
+  # ==========================================================================
+  federation-gateway:
+    image: python:3.11-slim@sha256:65bd3d9f1d7fa268dd1909973ba7eb4bdf41f6dcf2cfbe76ba9528b170f3fd79
+    container_name: stoa-federation-gateway
+    profiles: ["federation"]
+    ports:
+      - "${PORT_FEDERATION_GATEWAY:-9000}:9000"
+    environment:
+      KEYCLOAK_INTERNAL_URL: "http://keycloak:8080"
+      KEYCLOAK_URL: "http://localhost:${PORT_KEYCLOAK:-8080}"
+      KEYCLOAK_HOSTNAME_URL: "http://localhost/auth"
+    volumes:
+      - ../demo-federation/gateway/server.py:/app/server.py:ro
+    command: ["python", "/app/server.py"]
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Database Seeder (one-shot, profile-gated)
+  # ==========================================================================
+  # Usage:
+  #   SEED_PROFILE=dev docker compose --profile seed up stoa-seeder
+  #   SEED_PROFILE=staging docker compose --profile seed up stoa-seeder
+  #   SEED_PROFILE=prod docker compose --profile seed up stoa-seeder
+  #
+  # Or via Makefile:
+  #   make seed-dev | seed-staging | seed-prod | seed-check
+  # ==========================================================================
+  stoa-seeder:
+    build:
+      context: ../../control-plane-api
+      dockerfile: Dockerfile
+    container_name: stoa-seeder
+    entrypoint: ["python", "-m", "scripts.seeder"]
+    command: ["--profile", "${SEED_PROFILE:-dev}"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-stoa}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (set in .env or Vault)}@postgres:5432/${POSTGRES_DB:-stoa_platform}
+      SEED_PROFILE: ${SEED_PROFILE:-dev}
+    depends_on:
+      control-plane-api:
+        condition: service_healthy
+    networks:
+      - stoa-network
+    profiles:
+      - seed
+    restart: "no"
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  stoa-network:
+    driver: bridge
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  postgres-data:
+  redpanda-data:
+  prometheus-data:
+  tempo-data:
+  grafana-data:
+  loki-data:
+  opensearch-data:
+  opensearch-security:
+  alertmanager-data:
+  ldap-data:
+  ldap-config:
+  vault-agent-rendered:   # Agent-rendered secrets (api-secrets.env, gateway-vps-secrets.env)
+  vault-agent-creds:      # AppRole role-id + secret-id (populated by setup script)
+  vault-agent-token:      # Agent auto-auth token sink

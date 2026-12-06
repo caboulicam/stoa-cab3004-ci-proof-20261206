@@ -1,0 +1,914 @@
+import { ReactNode, useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useAuth } from '../contexts/AuthContext';
+import { useEnvironment } from '../contexts/EnvironmentContext';
+import type { Environment } from '../types';
+import { useBreadcrumbs } from '../hooks/useBreadcrumbs';
+import { Breadcrumb } from '@stoa/shared/components/Breadcrumb';
+import { useCommandPalette, type CommandItem } from '@stoa/shared/components/CommandPalette';
+import { StoaLogo } from '@stoa/shared/components/StoaLogo';
+import { useSequenceShortcuts } from '@stoa/shared/hooks';
+import { ThemeToggle } from '@stoa/shared/components/ThemeToggle';
+import { useTheme } from '@stoa/shared/contexts';
+import { EnvironmentChrome } from '@stoa/shared/components/EnvironmentChrome';
+import { useTranslation } from 'react-i18next';
+import { config } from '../config';
+import { LanguageToggle } from './LanguageToggle';
+import { apiService } from '../services/api';
+import {
+  LayoutDashboard,
+  Building2,
+  Layers,
+  AppWindow,
+  LogOut,
+  User,
+  ChevronDown,
+  Wrench,
+  AlertTriangle,
+  Activity,
+  Server,
+  ArrowUpDown,
+  Rocket,
+  Menu,
+  X,
+  Search,
+  Plus,
+  Sun,
+  Moon,
+  Gauge,
+  ClipboardList,
+  Check,
+  Users,
+  Sparkles,
+  Puzzle,
+  Bot,
+  Network,
+  KeyRound,
+  Shield,
+  GitCompareArrows,
+  FileText,
+  Webhook,
+  Settings,
+  UserPlus,
+  Lock,
+  DollarSign,
+  Fingerprint,
+} from 'lucide-react';
+import { clsx } from 'clsx';
+import { useApiConnectivity } from '../hooks/useApiConnectivity';
+
+interface LayoutProps {
+  children: ReactNode;
+}
+
+interface NavItem {
+  name: string;
+  href: string;
+  icon: typeof LayoutDashboard;
+  permission?: string;
+  shortcut?: string[];
+  badge?: string;
+  exact?: boolean;
+}
+
+interface NavSection {
+  title: string;
+  items: NavItem[];
+  accent?: boolean;
+}
+
+// Navigation config — name/title values are i18n keys, resolved via t() in render
+// CAB-1764: Rationalized to 8 sections / 34 items (from 50+ items)
+// All routes still work via URL or command palette — only sidebar nav is simplified.
+const navigationSections: NavSection[] = [
+  {
+    title: 'nav.overview',
+    items: [
+      { name: 'nav.dashboard', href: '/', icon: LayoutDashboard, shortcut: ['g', 'd'] },
+      {
+        name: 'nav.platformStatus',
+        href: '/operations',
+        icon: Activity,
+        permission: 'tenants:read',
+        shortcut: ['g', 'o'],
+      },
+    ],
+  },
+  {
+    title: 'nav.apiCatalog',
+    items: [
+      {
+        name: 'nav.apis',
+        href: '/apis',
+        icon: Layers,
+        permission: 'apis:read',
+        shortcut: ['g', 'a'],
+      },
+      {
+        name: 'nav.subscriptions',
+        href: '/subscriptions',
+        icon: FileText,
+        permission: 'apis:read',
+      },
+      {
+        name: 'nav.tenants',
+        href: '/tenants',
+        icon: Building2,
+        permission: 'tenants:read',
+        shortcut: ['g', 't'],
+      },
+    ],
+  },
+  {
+    title: 'nav.aiMcp',
+    accent: true,
+    items: [
+      {
+        name: 'nav.aiTools',
+        href: '/ai-tools',
+        icon: Wrench,
+        permission: 'apis:read',
+        shortcut: ['g', 'w'],
+        badge: 'STOA',
+      },
+      {
+        name: 'nav.mcpServers',
+        href: '/mcp-servers',
+        icon: Puzzle,
+        permission: 'admin:servers',
+        badge: 'NEW',
+      },
+      {
+        name: 'nav.skills',
+        href: '/skills',
+        icon: Sparkles,
+        permission: 'apis:read',
+      },
+      {
+        name: 'nav.toolPermissions',
+        href: '/tool-permissions',
+        icon: Shield,
+        permission: 'apis:read',
+      },
+      {
+        name: 'nav.llmCost',
+        href: '/llm-cost',
+        icon: DollarSign,
+        permission: 'tenants:read',
+      },
+    ],
+  },
+  {
+    title: 'nav.usersAccess',
+    items: [
+      {
+        name: 'nav.consumers',
+        href: '/consumers',
+        icon: Users,
+        permission: 'consumers:read',
+        shortcut: ['g', 'c'],
+      },
+      {
+        name: 'nav.applications',
+        href: '/applications',
+        icon: AppWindow,
+        permission: 'apps:read',
+      },
+      {
+        name: 'nav.credentials',
+        href: '/credential-mappings',
+        icon: KeyRound,
+        permission: 'apps:read',
+      },
+    ],
+  },
+  {
+    title: 'nav.apiDeployments',
+    items: [
+      {
+        name: 'nav.deployments',
+        href: '/api-deployments',
+        icon: Rocket,
+        permission: 'apis:read',
+      },
+    ],
+  },
+  {
+    title: 'nav.gateway',
+    items: [
+      { name: 'nav.gatewayOverview', href: '/gateway', icon: Server, permission: 'apis:read' },
+      {
+        name: 'nav.registry',
+        href: '/gateways',
+        icon: Server,
+        permission: 'tenants:read',
+      },
+      {
+        name: 'nav.configSync',
+        href: '/drift',
+        icon: GitCompareArrows,
+        permission: 'tenants:read',
+      },
+      {
+        name: 'nav.backendHealth',
+        href: '/proxy-owner',
+        icon: Activity,
+        permission: 'tenants:read',
+      },
+      {
+        name: 'nav.federation',
+        href: '/federation/accounts',
+        icon: Network,
+        permission: 'tenants:read',
+      },
+    ],
+  },
+  {
+    title: 'nav.monitoring',
+    items: [
+      {
+        name: 'nav.gatewayHealth',
+        href: '/observability',
+        icon: Gauge,
+        shortcut: ['g', 'g'],
+        exact: true,
+      },
+      {
+        name: 'nav.liveCalls',
+        href: '/observability/live-calls',
+        icon: Activity,
+        shortcut: ['g', 'f'],
+      },
+      {
+        name: 'nav.securityGuardrails',
+        href: '/observability/security',
+        icon: Shield,
+        permission: 'tenants:read',
+        shortcut: ['g', 's'],
+        exact: true,
+      },
+    ],
+  },
+  {
+    title: 'nav.governance',
+    items: [
+      {
+        name: 'nav.contracts',
+        href: '/contracts',
+        icon: FileText,
+        permission: 'apis:read',
+      },
+      {
+        name: 'nav.apiAccessRules',
+        href: '/audience-governance',
+        icon: Shield,
+        permission: 'apis:read',
+      },
+      {
+        name: 'nav.promotions',
+        href: '/promotions',
+        icon: ArrowUpDown,
+        permission: 'tenants:read',
+      },
+      {
+        name: 'nav.webhooks',
+        href: '/webhooks',
+        icon: Webhook,
+        permission: 'apps:read',
+      },
+      {
+        name: 'nav.auditLog',
+        href: '/audit-log',
+        icon: ClipboardList,
+        permission: 'audit:read',
+      },
+      {
+        name: 'nav.securityPosture',
+        href: '/security-posture',
+        icon: Shield,
+        permission: 'tenants:read',
+      },
+    ],
+  },
+  {
+    title: 'nav.admin',
+    items: [
+      {
+        name: 'nav.prospects',
+        href: '/admin/prospects',
+        icon: UserPlus,
+        permission: 'admin:prospects',
+      },
+      {
+        name: 'nav.accessRequests',
+        href: '/admin/access-requests',
+        icon: Lock,
+        permission: 'admin:access-requests',
+      },
+      {
+        name: 'nav.users',
+        href: '/admin/users',
+        icon: Users,
+        permission: 'admin:users',
+      },
+      {
+        name: 'nav.roles',
+        href: '/admin/roles',
+        icon: Shield,
+        permission: 'admin:roles',
+      },
+      {
+        name: 'nav.identity',
+        href: '/identity',
+        icon: Fingerprint,
+        permission: 'admin:users',
+      },
+      {
+        name: 'nav.aiOps',
+        href: '/hegemon',
+        icon: Bot,
+        permission: 'tenants:read',
+      },
+      {
+        name: 'nav.settings',
+        href: '/admin/settings',
+        icon: Settings,
+        permission: 'admin:settings',
+      },
+    ],
+  },
+];
+
+const SIDEBAR_SECTIONS_KEY = 'stoa-sidebar-sections';
+const ACTIVE_TENANT_KEY = 'stoa-active-tenant';
+
+// Prefetch route chunks on hover — loads JS before click for instant navigation
+const routePrefetchMap: Record<string, () => Promise<unknown>> = {
+  '/apis': () => import('../pages/APIs'),
+  '/tenants': () => import('../pages/Tenants'),
+  '/ai-tools': () => import('../pages/AITools'),
+  '/applications': () => import('../pages/Applications'),
+  '/deployments': () => import('../pages/Deployments'),
+  '/observability': () => import('../pages/GatewayObservability'),
+  '/observability/live-calls': () => import('../pages/CallFlow'),
+  '/observability/security': () => import('../pages/GatewayGuardrails'),
+};
+
+export function Layout({ children }: LayoutProps) {
+  const { t } = useTranslation();
+  const { user, logout, hasPermission } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const breadcrumbItems = useBreadcrumbs();
+  const { setOpen: setCommandPaletteOpen, setItems: setCommandItems } = useCommandPalette();
+  const { resolvedTheme, toggleTheme } = useTheme();
+  const { isConnected, isChecking } = useApiConnectivity();
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  // Collapsible section state — persisted to localStorage
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>(() => {
+    try {
+      const stored = localStorage.getItem(SIDEBAR_SECTIONS_KEY);
+      if (stored) return JSON.parse(stored);
+    } catch {
+      /* ignore corrupt data */
+    }
+    // CAB-1907: Default collapsed — only Overview + API Catalog expanded
+    return {
+      'nav.aiMcp': true,
+      'nav.usersAccess': true,
+      'nav.apiDeployments': true,
+      'nav.gateway': true,
+      'nav.monitoring': true,
+      'nav.governance': true,
+      'nav.admin': true,
+    };
+  });
+
+  const toggleSection = useCallback((title: string) => {
+    setCollapsedSections((prev) => {
+      const next = { ...prev, [title]: !prev[title] };
+      localStorage.setItem(SIDEBAR_SECTIONS_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, []);
+
+  // Tenant selector state
+  const [tenantDropdownOpen, setTenantDropdownOpen] = useState(false);
+  const tenantDropdownRef = useRef<HTMLDivElement>(null);
+  const queryClient = useQueryClient();
+
+  const { data: tenants } = useQuery({
+    queryKey: ['tenants'],
+    queryFn: () => apiService.getTenants(),
+    enabled: hasPermission('tenants:read'),
+    staleTime: 5 * 60 * 1000,
+  });
+
+  const [activeTenantId, setActiveTenantId] = useState<string>(
+    () => localStorage.getItem(ACTIVE_TENANT_KEY) || ''
+  );
+
+  const activeTenant = useMemo(() => {
+    const id = activeTenantId || user?.tenant_id;
+    return tenants?.find((t) => t.id === id || t.name === id);
+  }, [activeTenantId, user?.tenant_id, tenants]);
+
+  // Auto-select first tenant for cpi-admin users who have no tenant_id in JWT
+  useEffect(() => {
+    if (!activeTenantId && !user?.tenant_id && tenants && tenants.length > 0) {
+      const firstTenantId = tenants[0].id;
+      setActiveTenantId(firstTenantId);
+      localStorage.setItem(ACTIVE_TENANT_KEY, firstTenantId);
+    }
+  }, [activeTenantId, user?.tenant_id, tenants]);
+
+  const handleTenantSwitch = useCallback(
+    (tenantId: string) => {
+      setActiveTenantId(tenantId);
+      localStorage.setItem(ACTIVE_TENANT_KEY, tenantId);
+      setTenantDropdownOpen(false);
+      queryClient.invalidateQueries();
+    },
+    [queryClient]
+  );
+
+  // Close tenant dropdown on outside click
+  useEffect(() => {
+    if (!tenantDropdownOpen) return;
+    function handleClickOutside(event: MouseEvent) {
+      if (tenantDropdownRef.current && !tenantDropdownRef.current.contains(event.target as Node)) {
+        setTenantDropdownOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [tenantDropdownOpen]);
+
+  // Environment context (ADR-040)
+  const { activeEnvironment, activeConfig, environments, switchEnvironment } = useEnvironment();
+
+  const handleEnvSwitch = useCallback(
+    (env: string) => {
+      switchEnvironment(env as Environment);
+    },
+    [switchEnvironment]
+  );
+
+  const filteredSections = useMemo(
+    () =>
+      navigationSections
+        .map((section) => ({
+          ...section,
+          items: section.items.filter((item) => !item.permission || hasPermission(item.permission)),
+        }))
+        .filter((section) => section.items.length > 0),
+    [hasPermission]
+  );
+
+  const filteredNavigation = useMemo(
+    () => filteredSections.flatMap((s) => s.items),
+    [filteredSections]
+  );
+
+  // Close sidebar when route changes (mobile)
+  useEffect(() => {
+    setSidebarOpen(false);
+  }, [location.pathname]);
+
+  // Register sequence shortcuts for navigation (g+key)
+  const sequenceShortcuts = useMemo(
+    () =>
+      filteredNavigation
+        .filter((item) => item.shortcut)
+        .map((item) => ({
+          keys: item.shortcut!,
+          handler: () => navigate(item.href),
+          description: t('commandPalette.goTo', { name: t(item.name) }),
+        })),
+    [filteredNavigation, navigate, t]
+  );
+
+  useSequenceShortcuts(sequenceShortcuts);
+
+  // Memoize navigation commands separately (only changes when nav items change)
+  const navigationCommands = useMemo(
+    () =>
+      filteredNavigation.map((item) => ({
+        id: `nav-${item.href}`,
+        label: t(item.name),
+        description: t('commandPalette.navigateTo', { name: t(item.name) }),
+        icon: <item.icon className="h-4 w-4" />,
+        section: 'Navigation' as const,
+        shortcut: item.shortcut ? ['G', item.shortcut[1].toUpperCase()] : undefined,
+        keywords: [t(item.name).toLowerCase(), 'go', 'navigate'],
+        onSelect: () => navigate(item.href),
+      })),
+    [filteredNavigation, navigate, t]
+  );
+
+  // Register command palette items — only theme-dependent items rebuild on theme change
+  useEffect(() => {
+    const commands: CommandItem[] = [
+      ...navigationCommands,
+      // Quick actions
+      {
+        id: 'action-new-api',
+        label: t('commandPalette.createNewApi'),
+        description: t('commandPalette.createNewApiDesc'),
+        icon: <Plus className="h-4 w-4" />,
+        section: 'Actions',
+        shortcut: ['N'],
+        keywords: ['new', 'create', 'add', 'api'],
+        onSelect: () => {
+          navigate('/apis');
+        },
+      },
+      {
+        id: 'action-new-tenant',
+        label: t('commandPalette.createNewTenant'),
+        description: t('commandPalette.createNewTenantDesc'),
+        icon: <Plus className="h-4 w-4" />,
+        section: 'Actions',
+        keywords: ['new', 'create', 'add', 'tenant'],
+        onSelect: () => {
+          navigate('/tenants');
+        },
+      },
+      // User actions
+      {
+        id: 'user-logout',
+        label: t('common.logout'),
+        description: t('commandPalette.logoutDesc'),
+        icon: <LogOut className="h-4 w-4" />,
+        section: 'Account',
+        keywords: ['logout', 'sign out', 'exit'],
+        onSelect: logout,
+      },
+      // Theme toggle
+      {
+        id: 'toggle-theme',
+        label:
+          resolvedTheme === 'dark'
+            ? t('commandPalette.switchToLight')
+            : t('commandPalette.switchToDark'),
+        description: t('commandPalette.currentlyIn', { theme: resolvedTheme }),
+        icon: resolvedTheme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />,
+        section: 'Settings',
+        keywords: ['theme', 'dark', 'light', 'mode', 'toggle'],
+        onSelect: toggleTheme,
+      },
+    ];
+
+    setCommandItems(commands);
+  }, [navigationCommands, navigate, logout, setCommandItems, resolvedTheme, toggleTheme, t]);
+
+  return (
+    <div className="min-h-screen bg-neutral-100 dark:bg-neutral-900 transition-colors">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[200] focus:rounded focus:bg-white focus:text-neutral-900 focus:p-3 focus:outline focus:outline-2 focus:outline-primary-700"
+        onClick={() => document.getElementById('main-content')?.focus()}
+      >
+        {config.features.enableI18n
+          ? t('a11y.skipToMain', { defaultValue: 'Skip to main content' })
+          : 'Skip to main content'}
+      </a>
+      {/* Mobile sidebar backdrop */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/50 lg:hidden animate-fade-in"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
+      {/* Sidebar */}
+      <div
+        className={clsx(
+          'fixed inset-y-0 left-0 z-50 w-64 bg-neutral-100 dark:bg-neutral-950 border-r border-neutral-200 dark:border-neutral-800 transition-transform duration-300 ease-in-out lg:translate-x-0',
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        )}
+      >
+        {/* Sidebar header */}
+        <div className="flex h-16 items-center justify-between border-b border-neutral-200 dark:border-neutral-800 px-4">
+          <div className="flex items-center gap-2">
+            <StoaLogo size="sm" />
+            <div>
+              <h1 className="text-lg font-bold text-neutral-900 dark:text-white leading-tight">
+                STOA
+              </h1>
+              <p className="text-[10px] font-medium text-neutral-500 dark:text-neutral-400 tracking-wider uppercase">
+                {t('layout.controlPlane')}
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => setSidebarOpen(false)}
+            className="rounded-lg p-1.5 text-muted hover:bg-neutral-200 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-white lg:hidden"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <nav className="mt-2 px-3 overflow-y-auto" style={{ maxHeight: 'calc(100vh - 180px)' }}>
+          <div className="space-y-1">
+            {filteredSections.map((section) => {
+              const isCollapsed = !!collapsedSections[section.title];
+              return (
+                <div
+                  key={section.title}
+                  className={clsx(
+                    'rounded-lg',
+                    section.accent &&
+                      'border-l-2 border-primary-500 bg-primary-50/30 dark:bg-primary-950/20'
+                  )}
+                >
+                  <button
+                    onClick={() => toggleSection(section.title)}
+                    className={clsx(
+                      'flex items-center w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider transition-colors rounded hover:bg-neutral-200/50 dark:hover:bg-neutral-800/50',
+                      section.accent
+                        ? 'text-primary-600 dark:text-primary-400'
+                        : 'text-neutral-500 dark:text-neutral-500'
+                    )}
+                  >
+                    <ChevronDown
+                      className={clsx(
+                        'h-3 w-3 mr-1.5 transition-transform duration-200',
+                        isCollapsed && '-rotate-90'
+                      )}
+                    />
+                    {section.accent ? '\u26A1 ' : ''}
+                    {t(section.title)}
+                  </button>
+                  <div
+                    className={clsx(
+                      'grid transition-[grid-template-rows] duration-200 ease-in-out',
+                      isCollapsed ? 'grid-rows-[0fr]' : 'grid-rows-[1fr]'
+                    )}
+                  >
+                    <div className="overflow-hidden">
+                      <ul className="space-y-0.5 pb-1">
+                        {section.items.map((item) => {
+                          const isActive =
+                            location.pathname === item.href ||
+                            (!item.exact &&
+                              item.href !== '/' &&
+                              location.pathname.startsWith(`${item.href}/`));
+
+                          return (
+                            <li key={item.href}>
+                              <Link
+                                to={item.href}
+                                onMouseEnter={() => routePrefetchMap[item.href]?.()}
+                                className={clsx(
+                                  'flex items-center gap-3 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors',
+                                  isActive
+                                    ? 'bg-primary-600 text-white'
+                                    : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-white'
+                                )}
+                              >
+                                <item.icon className="h-4 w-4 flex-shrink-0" />
+                                <span className="truncate">{t(item.name)}</span>
+                                {item.badge && (
+                                  <span className="ml-auto rounded-full bg-accent-500/20 px-1.5 py-0.5 text-[10px] font-bold text-accent-600 dark:text-accent-400">
+                                    {item.badge}
+                                  </span>
+                                )}
+                                {!item.badge && item.shortcut && (
+                                  <span className="ml-auto text-xs text-neutral-500 hidden xl:block">
+                                    g{item.shortcut[1]}
+                                  </span>
+                                )}
+                              </Link>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </nav>
+
+        {/* Mobile-only: Env & Tenant selectors */}
+        <div className="lg:hidden border-t border-neutral-200 dark:border-neutral-800 px-3 py-3 space-y-2">
+          {/* Tenant selector */}
+          {tenants && tenants.length > 0 && (
+            <div>
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-500 mb-1 px-1">
+                {t('layout.tenant')}
+              </p>
+              {tenants.map((tenant) => {
+                const selectedId = activeTenantId || user?.tenant_id;
+                const isSelected = selectedId === tenant.id || selectedId === tenant.name;
+                return (
+                  <button
+                    key={tenant.id}
+                    onClick={() => {
+                      handleTenantSwitch(tenant.id);
+                      setSidebarOpen(false);
+                    }}
+                    className={clsx(
+                      'w-full flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors',
+                      isSelected
+                        ? 'bg-primary-50 dark:bg-primary-900/20 text-primary-700 dark:text-primary-300'
+                        : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-800'
+                    )}
+                  >
+                    <Building2 className="h-4 w-4 flex-shrink-0 text-muted" />
+                    <span className="flex-1 text-left truncate">
+                      {tenant.display_name || tenant.name}
+                    </span>
+                    {isSelected && <Check className="h-4 w-4 text-primary-600 flex-shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* User section */}
+        <div className="absolute bottom-0 left-0 right-0 border-t border-neutral-200 dark:border-neutral-800 p-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-primary-600 flex-shrink-0">
+              <User className="h-5 w-5 text-white" />
+            </div>
+            <div className="flex-1 min-w-0">
+              {user ? (
+                <>
+                  <p className="truncate text-sm font-medium text-neutral-900 dark:text-white">
+                    {user.name}
+                  </p>
+                  <p className="truncate text-xs text-neutral-500 dark:text-neutral-400">
+                    {user.roles.map((r) => user.role_display_names?.[r] || r).join(', ')}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="h-4 w-24 bg-neutral-300 dark:bg-neutral-700 rounded animate-pulse" />
+                  <div className="h-3 w-16 bg-neutral-300 dark:bg-neutral-700 rounded animate-pulse mt-1" />
+                </>
+              )}
+            </div>
+            {user && (
+              <button
+                onClick={logout}
+                className="rounded-lg p-2 text-muted hover:bg-neutral-200 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-white flex-shrink-0"
+                title={t('common.logout')}
+              >
+                <LogOut className="h-5 w-5" />
+              </button>
+            )}
+          </div>
+          <p className="mt-3 text-xs text-neutral-500 dark:text-neutral-400">
+            v{config.app.version}
+          </p>
+        </div>
+      </div>
+
+      {/* Main content */}
+      <div className="lg:pl-64">
+        {/* Environment chrome bar (Stripe-inspired, ADR-040) */}
+        <EnvironmentChrome
+          current={{
+            name: activeEnvironment,
+            label: activeConfig.label,
+            mode: activeConfig.mode,
+            color: activeConfig.color,
+          }}
+          environments={environments.map((env) => ({
+            name: env.name,
+            label: env.label,
+            mode: env.mode,
+            color: env.color,
+          }))}
+          onSwitch={(name) => handleEnvSwitch(name)}
+          variant="admin"
+          className="sticky top-0 z-50"
+        />
+
+        {/* Header */}
+        <header className="sticky top-[36px] z-40 flex h-16 items-center gap-4 border-b bg-white dark:bg-neutral-900 dark:border-neutral-800 px-4 sm:px-6 shadow-sm dark:shadow-none">
+          {/* Mobile menu button */}
+          <button
+            onClick={() => setSidebarOpen(true)}
+            className="rounded-lg p-2.5 text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 lg:hidden"
+          >
+            <Menu className="h-5 w-5" />
+          </button>
+
+          {/* Breadcrumbs */}
+          <Breadcrumb
+            items={breadcrumbItems}
+            showHome={false}
+            onNavigate={navigate}
+            className="flex-1 hidden sm:flex"
+          />
+
+          {/* Mobile: Just show current page name */}
+          <span className="flex-1 font-medium text-neutral-900 dark:text-white truncate sm:hidden">
+            {breadcrumbItems[breadcrumbItems.length - 1]?.label || 'Dashboard'}
+          </span>
+
+          {/* Command Palette trigger */}
+          <button
+            onClick={() => setCommandPaletteOpen(true)}
+            className="hidden sm:flex items-center gap-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-800 px-3 py-1.5 text-sm text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-700 hover:border-neutral-300 dark:hover:border-neutral-600 transition-colors"
+          >
+            <Search className="h-4 w-4" />
+            <span className="hidden md:inline">{t('common.search')}</span>
+            <kbd className="hidden md:flex items-center gap-0.5 rounded bg-white dark:bg-neutral-700 px-1.5 py-0.5 text-xs font-medium border border-neutral-200 dark:border-neutral-600">
+              <span className="text-xs">⌘</span>K
+            </kbd>
+          </button>
+
+          {/* Mobile search button */}
+          <button
+            onClick={() => setCommandPaletteOpen(true)}
+            className="rounded-lg p-2 text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 sm:hidden"
+          >
+            <Search className="h-5 w-5" />
+          </button>
+
+          {/* Language toggle */}
+          <LanguageToggle />
+
+          {/* Theme toggle */}
+          <ThemeToggle size="md" />
+
+          {/* Tenant selector */}
+          {(user?.tenant_id || (tenants && tenants.length > 0)) && (
+            <div className="hidden sm:block relative" ref={tenantDropdownRef}>
+              <button
+                onClick={() => setTenantDropdownOpen(!tenantDropdownOpen)}
+                className="flex items-center gap-2 rounded-lg bg-neutral-100 dark:bg-neutral-800 px-3 py-1.5 hover:bg-neutral-200 dark:hover:bg-neutral-700 transition-colors"
+              >
+                <Building2 className="h-4 w-4 text-neutral-500 dark:text-neutral-400" />
+                <span className="text-sm font-medium text-neutral-700 dark:text-neutral-300 max-w-[120px] truncate">
+                  {activeTenant?.display_name ||
+                    activeTenant?.name ||
+                    user?.tenant_id ||
+                    t('layout.selectTenant')}
+                </span>
+                <ChevronDown
+                  className={clsx(
+                    'h-4 w-4 text-muted transition-transform duration-200',
+                    tenantDropdownOpen && 'rotate-180'
+                  )}
+                />
+              </button>
+              {tenantDropdownOpen && tenants && tenants.length > 0 && (
+                <div className="absolute right-0 mt-1 w-64 bg-white dark:bg-neutral-800 rounded-lg border border-neutral-200 dark:border-neutral-700 shadow-lg z-50 py-1 max-h-64 overflow-y-auto">
+                  {tenants.map((tenant) => {
+                    const selectedId = activeTenantId || user?.tenant_id;
+                    const isSelected = selectedId === tenant.id || selectedId === tenant.name;
+                    return (
+                      <button
+                        key={tenant.id}
+                        onClick={() => handleTenantSwitch(tenant.id)}
+                        className={clsx(
+                          'w-full flex items-center gap-3 px-3 py-2 text-left text-sm transition-colors',
+                          isSelected
+                            ? 'bg-primary-50 dark:bg-primary-900/20 text-primary-700 dark:text-primary-300'
+                            : 'text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-neutral-700'
+                        )}
+                      >
+                        <Building2 className="h-4 w-4 flex-shrink-0 text-muted" />
+                        <div className="flex-1 min-w-0">
+                          <p className="truncate font-medium">
+                            {tenant.display_name || tenant.name}
+                          </p>
+                          <p className="truncate text-xs text-neutral-500 dark:text-neutral-400">
+                            {tenant.name}
+                          </p>
+                        </div>
+                        {isSelected && <Check className="h-4 w-4 text-primary-600 flex-shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </header>
+
+        {/* API connectivity banner */}
+        {!isConnected && !isChecking && (
+          <div className="bg-red-600 text-white px-4 py-2 text-sm text-center">
+            <AlertTriangle className="inline h-4 w-4 mr-2 -mt-0.5" />
+            {t('layout.apiError')}
+          </div>
+        )}
+
+        {/* Page content */}
+        <main id="main-content" tabIndex={-1} className="p-4 sm:p-6">
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}

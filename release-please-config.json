@@ -1,0 +1,46 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bump-minor-pre-major": true,
+  "bump-patch-for-minor-pre-major": true,
+  "include-component-in-tag": true,
+  "include-v-in-tag": true,
+  "separate-pull-requests": true,
+  "pull-request-overflow-handler": "GITHUB_API",
+  "draft": true,
+  "force-tag-creation": true,
+  "commit-search-depth": 1000,
+  "changelog-sections": [
+    {"type": "feat", "section": "Features", "hidden": false},
+    {"type": "fix", "section": "Bug Fixes", "hidden": false},
+    {"type": "perf", "section": "Performance", "hidden": false},
+    {"type": "security", "section": "Security", "hidden": false},
+    {"type": "docs", "section": "Documentation", "hidden": true},
+    {"type": "chore", "section": "Maintenance", "hidden": true},
+    {"type": "refactor", "section": "Refactoring", "hidden": true},
+    {"type": "test", "section": "Tests", "hidden": true},
+    {"type": "ci", "section": "CI/CD", "hidden": true}
+  ],
+  "packages": {
+    "control-plane-api": {
+      "release-type": "python",
+      "component": "control-plane-api",
+      "extra-files": ["control-plane-api/pyproject.toml"]
+    },
+    "control-plane-ui": {
+      "release-type": "node",
+      "component": "control-plane-ui"
+    },
+    "portal": {
+      "release-type": "node",
+      "component": "portal"
+    },
+    "stoa-gateway": {
+      "release-type": "rust",
+      "component": "stoa-gateway"
+    },
+    "stoa-go": {
+      "release-type": "go",
+      "component": "stoa-go"
+    }
+  }
+}

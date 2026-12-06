@@ -1,0 +1,34 @@
+name: 'Setup Node.js Environment'
+description: 'Setup Node.js with npm ci and caching'
+
+inputs:
+  node-version:
+    description: 'Node.js version'
+    required: false
+    default: '20'
+  working-directory:
+    description: 'Component directory'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js ${{ inputs.node-version }}
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: 'npm'
+        cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+    - name: Install shared dependencies
+      shell: bash
+      run: |
+        if [ -f "shared/package.json" ]; then
+          echo "Installing shared dependencies..."
+          cd shared && npm ci --ignore-scripts --legacy-peer-deps
+        fi
+
+    - name: Install dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: npm ci

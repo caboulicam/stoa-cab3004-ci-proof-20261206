@@ -1,0 +1,164 @@
+{
+  "generated_at": "2026-04-16T08:03:14Z",
+  "project": "stoa",
+  "sessions": [
+    {
+      "instance_id": "t21295-dfda",
+      "role": "interactive",
+      "ticket": "CAB-1930",
+      "step": "merged",
+      "pr": 2371
+    },
+    {
+      "instance_id": "t23494-8715",
+      "role": "interactive",
+      "ticket": "CAB-2066",
+      "step": "merged",
+      "pr": 2377
+    },
+    {
+      "instance_id": "t26584-e931",
+      "role": "interactive",
+      "ticket": "CAB-1917",
+      "step": "claimed",
+      "pr": null
+    }
+  ],
+  "tickets": [
+    {
+      "id": "CAB-1582",
+      "title": "[SEC] R\u00e9diger la Data Processing Policy",
+      "status": "Todo",
+      "estimate": 2,
+      "component": "",
+      "summary": "# Contexte  Council N3m0 (8/10) : formaliser une politique de transit des donn\u00e9es pour les 3 modes d..."
+    },
+    {
+      "id": "CAB-1583",
+      "title": "[BENCH] Phase T1 \u2014 Premier test HEGEMON sur Mistral Small",
+      "status": "Duplicate",
+      "estimate": 3,
+      "component": "",
+      "summary": "# Contexte  Council Archi 50x50 (9/10) + strat\u00e9gie Coprocesseur ARM : commencer le multi-provider MAINTENANT, pas demain"
+    },
+    {
+      "id": "CAB-1641",
+      "title": "[MEGA] Chatbot Security Threat Model & Defense Architecture",
+      "status": "InProgress",
+      "estimate": 21,
+      "component": "",
+      "summary": "## Context  Le STOA Portal Chatbot est un \"Conversational Control Plane\" : une interface en langage naturel qui pilote l"
+    },
+    {
+      "id": "CAB-1642",
+      "title": "feat(hegemon): Remote Sync + Health \u2014 PocketBase deploy, stale cleanup, circuit breaker, Grafana",
+      "status": "In Review",
+      "estimate": 8,
+      "component": "backend",
+      "summary": "## Context  Re-scoped Phase A of CAB-1512 (Agent State Store P4-P6). Combines P4+P5 for maximum value.  ## Scope  1. Dep"
+    },
+    {
+      "id": "CAB-1598",
+      "title": "[AI-Factory] Test Phase T1 \u2014 1 t\u00e2che HEGEMON sur Mistral Small",
+      "status": "Duplicate",
+      "estimate": 3,
+      "component": "",
+      "summary": "## Contexte  Council Archi 50x50 : strat\u00e9gie coprocesseur ARM. Phase T1 = t\u00e2ches p\u00e9riph\u00e9riques sur Mistral Small, risque"
+    },
+    {
+      "id": "CAB-1602",
+      "title": "[INFRA] Provisionner VPS STOA-bench (OpenSearch + Arena runner)",
+      "status": "Todo",
+      "estimate": 3,
+      "component": "",
+      "summary": "## Contexte  STOA-bench arena n\u00e9cessite un OpenSearch d\u00e9di\u00e9 pour les r\u00e9sultats de bench + capacit\u00e9 de run des \u00e9valuation"
+    },
+    {
+      "id": "CAB-1664",
+      "title": "[MEGA] feat(ui): full environment scoping \u2014 Console data filtered by active env (CAB-1658 follow-up)",
+      "status": "Todo",
+      "estimate": 21,
+      "component": "frontend",
+      "summary": "## Context  MEGA CAB-1658 delivered the environment switcher infrastructure (API endpoint, UI providers, E2E). But switc"
+    },
+    {
+      "id": "CAB-1666",
+      "title": "feat(api,ui): [MEGA] Hegemon Observability via STOA Console",
+      "status": "Todo",
+      "estimate": 21,
+      "component": "",
+      "summary": "## Context  The Hegemon AI Factory runs 5 autonomous workers (Contabo VPS fleet) that create PRs, run tests, and close L"
+    },
+    {
+      "id": "CAB-1669",
+      "title": "fix(api): JWT tokens missing 'sub' claim \u2014 fallback to email identifier",
+      "status": "InProgress",
+      "estimate": 3,
+      "component": "backend",
+      "summary": "## Context  All authenticated API requests log a warning: `JWT token missing 'sub' claim, using fallback identifier`. Th"
+    }
+  ],
+  "claims": [],
+  "recent_milestones": [
+    {
+      "ticket": "CAB-1917",
+      "step": "claimed",
+      "pr": null,
+      "created_at": "2026-04-16T08:03:04Z"
+    },
+    {
+      "ticket": "CAB-2066",
+      "step": "merged",
+      "pr": 2377,
+      "created_at": "2026-04-16T07:46:23Z"
+    },
+    {
+      "ticket": "CAB-2066",
+      "step": "merged",
+      "pr": 156,
+      "created_at": "2026-04-16T07:29:37Z"
+    },
+    {
+      "ticket": "CAB-2066",
+      "step": "paused",
+      "pr": null,
+      "created_at": "2026-04-16T07:28:40Z"
+    },
+    {
+      "ticket": "CAB-2066",
+      "step": "paused",
+      "pr": null,
+      "created_at": "2026-04-16T07:27:39Z"
+    },
+    {
+      "ticket": "CAB-2066",
+      "step": "pr-created",
+      "pr": 2377,
+      "created_at": "2026-04-16T07:26:08Z"
+    },
+    {
+      "ticket": "CAB-2066",
+      "step": "coding",
+      "pr": null,
+      "created_at": "2026-04-16T07:25:03Z"
+    },
+    {
+      "ticket": "CAB-2066",
+      "step": "merged",
+      "pr": 2375,
+      "created_at": "2026-04-16T07:16:38Z"
+    },
+    {
+      "ticket": "CAB-2066",
+      "step": "paused",
+      "pr": null,
+      "created_at": "2026-04-16T07:15:01Z"
+    },
+    {
+      "ticket": "CAB-2066",
+      "step": "paused",
+      "pr": null,
+      "created_at": "2026-04-16T07:12:11Z"
+    }
+  ]
+}

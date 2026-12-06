@@ -1,0 +1,28 @@
+services:
+  arena:
+    image: ghcr.io/stoa-platform/arena-bench:0.2.0
+    container_name: arena-bench
+    network_mode: host
+    entrypoint: ["bash"]
+    command: ["/scripts/run-arena.sh"]
+    user: "12345:12345"
+    volumes:
+      - ./scripts:/scripts:ro
+    tmpfs:
+      - /tmp:size=128m
+    environment:
+      - PUSHGATEWAY_URL=${PUSHGATEWAY_URL:-https://pushgateway.gostoa.dev}
+      - PUSHGATEWAY_AUTH=${PUSHGATEWAY_AUTH:-***PUSHGATEWAY_AUTH_REMOVED***}
+      - RUNS=${RUNS:-5}
+      - DISCARD_FIRST=${DISCARD_FIRST:-1}
+      - TIMEOUT=${TIMEOUT:-5}
+      - SCRIPT_PATH=/scripts/benchmark.js
+      - ARENA_INSTANCE=${ARENA_INSTANCE:-vps}
+      - GATEWAYS=${GATEWAYS}
+      - OPENSEARCH_ENABLED=${OPENSEARCH_ENABLED:-false}
+      - OPENSEARCH_URL=${OPENSEARCH_URL:-}
+      - OPENSEARCH_USER=${OPENSEARCH_USER:-}
+      - OPENSEARCH_PASSWORD=${OPENSEARCH_PASSWORD:-}
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true

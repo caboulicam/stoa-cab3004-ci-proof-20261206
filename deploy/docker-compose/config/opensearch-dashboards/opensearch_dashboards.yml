@@ -1,0 +1,54 @@
+# =============================================================================
+# STOA Logs - OpenSearch Dashboards Configuration
+# =============================================================================
+# CAB-1114 Phase 3: OIDC Authentication via Keycloak + Multi-tenancy
+# =============================================================================
+
+server.host: "0.0.0.0"
+server.port: 5601
+server.basePath: "/logs"
+server.rewriteBasePath: true
+
+# ---------------------------------------------------------------------------
+# OpenSearch connection (TLS enabled, demo certs)
+# ---------------------------------------------------------------------------
+opensearch.hosts: ["https://opensearch:9200"]
+opensearch.ssl.verificationMode: none
+opensearch.username: "kibanaserver"
+# opensearch.password injected at runtime via OPENSEARCH_PASSWORD env var (set in docker-compose.yml)
+opensearch.requestHeadersAllowlist: ["Authorization", "securitytenant"]
+
+# ---------------------------------------------------------------------------
+# Security Plugin - OIDC via Keycloak
+# ---------------------------------------------------------------------------
+opensearch_security.auth.type: ["basicauth", "openid"]
+opensearch_security.auth.multiple_auth_enabled: true
+opensearch_security.openid.connect_url: "http://keycloak:8080/realms/stoa/.well-known/openid-configuration"
+opensearch_security.openid.client_id: "opensearch-dashboards"
+# opensearch_security.openid.client_secret injected at runtime via
+# OPENSEARCH_SECURITY_OPENID_CLIENT_SECRET env var (set in docker-compose.yml)
+opensearch_security.openid.scope: "openid"
+opensearch_security.openid.base_redirect_url: "http://keycloak:5601/logs"
+opensearch_security.openid.logout_url: "http://keycloak:8080/realms/stoa/protocol/openid-connect/logout?redirect_uri=http://keycloak:5601/logs"
+opensearch_security.openid.root_ca: ""
+opensearch_security.openid.verify_hostnames: false
+opensearch_security.openid.trust_dynamic_headers: true
+
+# ---------------------------------------------------------------------------
+# Multi-tenancy (saved objects isolation per tenant)
+# ---------------------------------------------------------------------------
+opensearch_security.multitenancy.enabled: true
+opensearch_security.multitenancy.tenants.preferred: ["Private", "Global"]
+
+# ---------------------------------------------------------------------------
+# STOA Branding
+# ---------------------------------------------------------------------------
+opensearchDashboards.branding:
+  applicationTitle: "STOA Logs"
+  mark:
+    defaultUrl: "/assets/stoa-logo-mark.svg"
+  logo:
+    defaultUrl: "/assets/stoa-logo-mark.svg"
+  faviconUrl: "/assets/stoa-favicon.svg"
+  loadingLogo:
+    defaultUrl: "/assets/stoa-logo-mark.svg"
