@@ -25,6 +25,17 @@ for k,v in s['services'].items():
  lines.extend([f'  {k}:','    platform: linux/amd64'])
  if v.get('ports'):
   lines.append('    ports: !override ["127.0.0.1:18080:8080"]' if k=='stoa-gateway' else '    ports: !reset []')
+lines.extend(['  mock-backend:', '    healthcheck:', '      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/ping"]'])
+# Use existing service sections instead of duplicate mappings.
+extra=lines[-3:]; del lines[-3:]
+i=lines.index('  mock-backend:')+1
+lines[i:i]=extra[1:]
+i=lines.index('  promtail:')+1
+lines[i:i]=['    profiles: [host-collector-excluded]', '    volumes: !reset []']
+i=lines.index('  alertmanager:')+1
+lines[i:i]=['    volumes: !override', f'      - {d}/alertmanager.local.yml:/etc/alertmanager/alertmanager.yml:ro', '      - alertmanager-data:/alertmanager']
+(d/'alertmanager.local.yml').write_text('route:\n  receiver: discard\nreceivers:\n  - name: discard\n')
+(d/'alertmanager.local.yml').chmod(0o644)
 (d/'runner.yml').write_text('\n'.join(lines)+'\n')
 (d/'render.json').unlink()
 print(f"Preflight: {len(s['services'])} services, no builds, isolated namespace, no public host ports")
@@ -64,7 +75,23 @@ chmod 0644 "$certs/"*.pem
 for f in "${cert_files[@]}"; do test -f "$certs/$f"; done
 openssl verify -CAfile "$certs/root-ca.pem" "$certs/esnode.pem" "$certs/kirk.pem"
 rm "$out/ca.key"
-echo "Starting full demo on native AMD64 with ephemeral OpenSearch TLS"
+echo 'Diagnostic overrides: Promtail excluded, localhost IPv4 mock probe, Alertmanager discard receiver'
+"${c[@]}" up -d --no-build --wait --wait-timeout 60 postgres > "$out/postgres-start.log" 2>&1 || true
+"${c[@]}" logs --no-color --tail 200 postgres > "$out/postgres.log" 2>&1
+python3 - "$out/postgres.log" <<'PYPG'
+import sys,re
+from pathlib import Path
+s=Path(sys.argv[1]).read_text(errors='replace')
+for k,p in {'init_script_ran':r'running .*01-init-db.sql','init_script_permission_error':r'permission denied','init_script_missing':r'No such file or directory|is a directory','main_database_grant_failure':r'database "stoa_platform" does not exist','role_missing':r'role "stoa" does not exist','postgres_reported_error':r'\bERROR:','postgres_reported_fatal':r'\bFATAL:'}.items(): print(f'postgres {k}={bool(re.search(p,s,re.I))}')
+PYPG
+db=$("${c[@]}" exec -T postgres psql -U stoa -d postgres -Atc "select 1 from pg_database where datname='keycloak'")
+if [[ "$db" != 1 ]]; then
+ echo 'Keycloak database missing after pristine Postgres init; create only in diagnostic database'
+ "${c[@]}" exec -T postgres createdb -U stoa -O stoa keycloak
+else
+ echo 'Keycloak database present after pristine Postgres init'
+fi
+echo "Starting full demo on native AMD64 with diagnostic prerequisites" 
 start=$(date +%s)
 set +e
 "${c[@]}" up -d --no-build --wait --wait-timeout 300 >"$out/full.log" 2>&1
@@ -109,7 +136,7 @@ for service in ['keycloak','mock-backend','promtail','alertmanager']:
  matched=[safe(line) for line in lines if re.search(r'(?i)error|exception|denied|invalid|unrecognized|failed|not found|fatal|unsupported',line)]
  for line in list(dict.fromkeys(matched))[-8:]: print(line)
  p=d/f'{service}.health'
- if p.exists():
+ if p.is_file():
   h=json.loads(p.read_text()) or {}
   for row in h.get('Log',[])[-2:]: print('health',row.get('ExitCode'),safe(row.get('Output','').strip().replace('\n',' ')))
 PYDIAG
