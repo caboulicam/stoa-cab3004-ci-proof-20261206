@@ -81,6 +81,38 @@ echo "Gateway readiness HTTP ${ready:-unreachable}"
 if [[ $ready == 503 ]] && grep -iq 'tool policy unavailable' "$out/ready"; then echo 'Gateway readiness reason: tool policy unavailable'; fi
 if (( rc != 0 )); then
   grep -Ei 'unhealthy|failed to start|manifest unknown|no matching manifest|not enough' "$out/full.log" | tail -10 | cut -c1-250 || true
+  for svc in keycloak mock-backend promtail alertmanager; do
+    "${c[@]}" logs --no-color --tail 200 "$svc" > "$out/$svc.log" 2>&1 || true
+    cid=$("${c[@]}" ps -aq "$svc")
+    if [[ -n "$cid" ]]; then docker inspect --format '{{json .State.Health}}' "$cid" > "$out/$svc.health" || true; fi
+  done
+  python3 - "$out" <<'PYDIAG'
+import json,re,sys
+from pathlib import Path
+d=Path(sys.argv[1])
+values=[]
+for line in Path('.env').read_text().splitlines():
+ if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*=',line): continue
+ k,v=line.split('=',1)
+ if re.search(r'PASSWORD|SECRET|TOKEN|API_KEY|PRIVATE_KEY|CREDENTIAL',k) and v:
+  values.append(v.strip('\"\''))
+def safe(line):
+ for v in sorted(set(values),key=len,reverse=True):
+  if v: line=line.replace(v,'[redacted]')
+ line=re.sub(r'(?i)(Authorization|password|token|secret|credential)\s*[:=]\s*[^ ,;]+',r'\1=[redacted]',line)
+ line=re.sub(r'(?i)https?://[^/\s:@]+:[^/\s@]+@','https://[redacted]@',line)
+ line=re.sub(r'[-_A-Za-z0-9=]{40,}','[redacted]',line)
+ return line[:300]
+for service in ['keycloak','mock-backend','promtail','alertmanager']:
+ lines=(d/f'{service}.log').read_text(errors='replace').splitlines()
+ print(f'--- {service} classified startup diagnostics')
+ matched=[safe(line) for line in lines if re.search(r'(?i)error|exception|denied|invalid|unrecognized|failed|not found|fatal|unsupported',line)]
+ for line in list(dict.fromkeys(matched))[-8:]: print(line)
+ p=d/f'{service}.health'
+ if p.exists():
+  h=json.loads(p.read_text()) or {}
+  for row in h.get('Log',[])[-2:]: print('health',row.get('ExitCode'),safe(row.get('Output','').strip().replace('\n',' ')))
+PYDIAG
 fi
 echo "CAB-3005 receipt: native amd64 compose=$rc readiness=${ready:-unreachable} ephemeral_tls=yes"
 exit "$rc"
