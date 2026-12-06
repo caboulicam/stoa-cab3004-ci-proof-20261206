@@ -361,7 +361,7 @@ jobs:
         id: verify-version
         env:
           VERIFY_PLATFORM: linux/${{ matrix.arch }}
-          APP_VERSION: ${{ steps.app-version.outputs.version }}
+          APP_VERSION: ${{ matrix.arch == 'arm64' && '0.0.0-ci-negative' || steps.app-version.outputs.version }}
           IMAGE_TAGS: stoa-version-check:local
         run: python3 -B scripts/ci/verify_image_version.py
 
@@ -483,3 +483,26 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  pull-verified-indexes:
+    name: Pull verified indexes (${{ matrix.arch }})
+    if: ${{ github.repository == 'caboulicam/stoa-cab3004-ci-proof-20261206' && github.event_name == 'workflow_dispatch' && inputs.candidate_only == true }}
+    strategy: *native-runners
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: read
+    env:
+      PLATFORM: linux/${{ matrix.arch }}
+    steps:
+      - *login
+      - name: Pull all four prior index digests on this native engine
+        run: |
+          docker pull --platform "$PLATFORM" 'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-api@sha256:61b3e0440fa73089caa07b7d5917c37a21a9fddfe0e65f2df7b7e52cc55a9c28'
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' 'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-api@sha256:61b3e0440fa73089caa07b7d5917c37a21a9fddfe0e65f2df7b7e52cc55a9c28')" = "$PLATFORM"
+          docker pull --platform "$PLATFORM" 'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-ui@sha256:1b29a75b395418bdef8e94ccbe1a2e95f764e743573df994817895c0cb661871'
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' 'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-ui@sha256:1b29a75b395418bdef8e94ccbe1a2e95f764e743573df994817895c0cb661871')" = "$PLATFORM"
+          docker pull --platform "$PLATFORM" 'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/portal@sha256:56fe573414216f5cd5a00805d5dd56c7535c0fb5a85713dec858680966cf3ff6'
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' 'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/portal@sha256:56fe573414216f5cd5a00805d5dd56c7535c0fb5a85713dec858680966cf3ff6')" = "$PLATFORM"
+          docker pull --platform "$PLATFORM" 'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/stoa-gateway@sha256:9586de18ff67c23864b1fc79f12be35d36d3e1931e058fc13837392fdd4a744f'
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' 'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/stoa-gateway@sha256:9586de18ff67c23864b1fc79f12be35d36d3e1931e058fc13837392fdd4a744f')" = "$PLATFORM"
