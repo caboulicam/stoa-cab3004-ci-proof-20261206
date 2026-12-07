@@ -279,8 +279,8 @@ services:
       # Read signed tool policies with a dedicated private_key_jwt identity.
       STOA_KEYCLOAK_CLIENT_ID: stoa-demo-policy-reader
       STOA_KEYCLOAK_CLIENT_KEY_PATH: /run/stoa-policy/client.pem
-      # Token requests use STOA_KEYCLOAK_INTERNAL_URL, but Keycloak only accepts
-      # the public token endpoint as the client assertion audience.
+      # Keep HTTP token requests on the internal network and sign the client
+      # assertion for the public token endpoint expected by Keycloak.
       STOA_KEYCLOAK_CLIENT_ASSERTION_AUDIENCE: http://localhost:${PORT_KEYCLOAK:-8080}/realms/stoa/protocol/openid-connect/token
       STOA_MCP_AUDIENCE: stoa-demo-mcp
       STOA_MCP_SERVER_ID: 6e2f8c1a-4d3b-4f7e-9a15-0c8b7d6e5f42
