@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   replay:
@@ -24,6 +25,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p evidence inputs
+          if ! command -v rg >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ripgrep; fi
+          command -v rg >/dev/null
           {
             test "$RUNNER_ENVIRONMENT" = github-hosted
             test "$RUNNER_ARCH" = X64
@@ -43,27 +46,28 @@ jobs:
             sysctl vm.max_map_count
           } 2>&1 | tee evidence/native-runner.txt
 
-      - name: Download and verify the exact archives
-        env:
-          PACKET_ENDPOINT: ${{ secrets.STOA_LOT2_61012615_REPLAY_PACKET }}
+      - name: Retrieve the checked archives and bundle from the preceding proof
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: lot2-61012615-exact-inputs
+          path: inputs
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 47858603157
+
+      - name: Verify the exact archive bytes again
         run: |
           set -euo pipefail
-          test -n "$PACKET_ENDPOINT"
           cd inputs
-          for file in SHA256SUMS replay-inputs.zip control-plane-api.oci.tar control-plane-ui.oci.tar portal.oci.tar stoa-gateway.oci.tar; do
-            curl --fail --silent --show-error --retry 3 --connect-timeout 15 --max-time 240 "$PACKET_ENDPOINT/$file" -o "$file"
-          done
           printf '%s  %s\n' c5d066155bffcf51775ad57faf924a17bbbe13e61c83a15fcc3a048e54c207b7 SHA256SUMS | sha256sum --check
           sha256sum --strict --check SHA256SUMS | tee ../evidence/input-checksums.txt
 
-      - name: Retain the checked archives and the source bundle
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: Check out the proof-only third-party mirror map
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          name: lot2-61012615-exact-inputs
-          path: inputs/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
+          persist-credentials: false
+          path: proof-config
+          sparse-checkout: .github/validation/lot2/mirrors-amd64.json
+          sparse-checkout-cone-mode: false
 
       - name: Materialize the exact candidate source and archive layout
         run: |
@@ -96,7 +100,19 @@ jobs:
       - name: Run the unmodified signed-MCP two-installation replay
         run: |
           set -euo pipefail
-          bash lot2/run-pair.sh amd64 > >(tee evidence/replay-amd64.txt) 2> >(tee evidence/replay-amd64-stderr.txt >&2)
+          python3 - <<'PYMAP'
+          import json, pathlib
+          mapping=pathlib.Path('lot2/platform-amd64.json')
+          known=json.loads(mapping.read_bytes())
+          mirrors=json.loads(pathlib.Path('proof-config/.github/validation/lot2/mirrors-amd64.json').read_bytes())
+          for original, replacement in mirrors.items():
+              assert replacement.startswith('mirror.gcr.io/')
+              assert original.rsplit('@',1)[1] == replacement.rsplit('@',1)[1]
+          assert set(mirrors) <= set(known.values())
+          mapping.write_text(json.dumps({key:mirrors.get(ref,ref) for key,ref in known.items()},indent=2)+'\n')
+          PYMAP
+          cp lot2/platform-amd64.json evidence/third-party-platform-map.json
+          bash lot2/run-pair.sh amd64 > evidence/replay-amd64.txt 2> evidence/replay-amd64-stderr.txt
           grep -q '^engine=.*target=linux/amd64 execution=native$' evidence/replay-amd64.txt
           grep -q '^Both public fingerprints were retained$' evidence/replay-amd64.txt
           grep -q '^GET /ready: 503 (tool policy unavailable)$' evidence/replay-amd64.txt
