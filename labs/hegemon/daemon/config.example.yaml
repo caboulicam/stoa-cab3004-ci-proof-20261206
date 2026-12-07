@@ -1,0 +1,87 @@
+# HEGEMON Daemon Configuration
+# Copy to config.yaml and fill in values.
+# Env vars are expanded: ${VAR_NAME}
+
+linear:
+  api_key: "${LINEAR_API_KEY}"
+  team_id: "624a9948-a160-4e47-aba5-7f9404d23506"  # CAB-ING
+  poll_interval: "60s"
+
+workers:
+  - name: worker-1
+    host: "<HEGEMON_W1_IP>"
+    user: hegemon
+    ssh_key: "~/.ssh/id_ed25519"
+    roles: [backend]
+    infisical_secret_path: "/hegemon/worker-1"  # Per-worker API key (fallback: /anthropic)
+
+  - name: worker-2
+    host: "<HEGEMON_W2_IP>"
+    user: hegemon
+    ssh_key: "~/.ssh/id_ed25519"
+    roles: [frontend]
+    infisical_secret_path: "/hegemon/worker-2"
+
+  - name: worker-3
+    host: "<HEGEMON_W3_IP>"
+    user: hegemon
+    ssh_key: "~/.ssh/id_ed25519"
+    roles: [mcp]
+    infisical_secret_path: "/hegemon/worker-3"
+
+  - name: worker-4
+    host: "<HEGEMON_W4_IP>"
+    user: hegemon
+    ssh_key: "~/.ssh/id_ed25519"
+    roles: [auth]
+    infisical_secret_path: "/hegemon/worker-4"
+
+  - name: worker-5
+    host: "<HEGEMON_W5_IP>"
+    user: hegemon
+    ssh_key: "~/.ssh/id_ed25519"
+    roles: [qa]
+    infisical_secret_path: "/hegemon/worker-5"
+
+slack:
+  webhook_url: "${SLACK_WEBHOOK_URL}"
+
+# Notification hardening: throttle, digest, retry cap.
+notification:
+  health_cooldown: "1h"    # Min interval between health alerts per worker (default: 1h)
+  digest_interval: "30m"   # Buffer non-critical events, flush as single message (default: 30m)
+  max_retries: 3           # Max dispatch retries per ticket before giving up (default: 3)
+
+# Timeout per estimate (story points). Progressive per Council adjustment.
+timeouts:
+  1: "10m"
+  2: "10m"
+  3: "15m"
+  5: "30m"
+  8: "45m"
+  13: "60m"
+  21: "90m"
+
+health_check:
+  interval: "120s"
+  ssh_timeout: "10s"
+
+state:
+  db_path: "./hegemon.db"
+
+# Gateway integration: HTTP dispatch, centralized budget, and claims.
+# Requires CAB-1712 Keycloak service accounts to be set up first.
+gateway:
+  url: ""                                    # Gateway URL (e.g. "https://mcp.gostoa.dev"). Empty = disabled.
+  client_id: "${HEGEMON_KC_CLIENT_ID}"       # Keycloak client ID (e.g. "hegemon-worker-backend")
+  client_secret: "${HEGEMON_KC_CLIENT_SECRET}" # Keycloak client secret (from Infisical)
+  keycloak_url: "https://auth.gostoa.dev"    # Keycloak token endpoint base
+  dispatch_mode: "ssh"                       # "ssh" (default) | "gateway" | "hybrid"
+
+repo:
+  path: "~/stoa"
+  branch: "main"
+
+log:
+  level: "info"
+  max_age_days: 7

@@ -1,0 +1,26 @@
+# =============================================================================
+# STOA Platform - OpenSearch Internal Users
+# =============================================================================
+# CAB-1114 Phase 3: Service accounts for admin and Dashboards
+# =============================================================================
+
+_meta:
+  type: "internalusers"
+  config_version: 2
+
+# Admin user — used by init scripts and securityadmin CLI
+# Store the credential in the secrets backend (OpenBao, ADR-075) — regenerate hash with:
+#   plugins/opensearch-security/tools/hash.sh -p "<admin password>"
+admin:
+  hash: "REPLACE_WITH_BCRYPT_HASH"
+  reserved: true
+  backend_roles:
+    - "admin"
+  description: "OpenSearch admin user"
+
+# Dashboards service account — used by OpenSearch Dashboards to communicate with OpenSearch
+# Store the credential in the secrets backend (OpenBao, ADR-075)
+kibanaserver:
+  hash: "REPLACE_WITH_BCRYPT_HASH"
+  reserved: true
+  description: "OpenSearch Dashboards internal service account"

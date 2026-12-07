@@ -1,0 +1,30 @@
+-- Applied only to the disposable API database after the pinned API's migrations.
+BEGIN;
+
+INSERT INTO tenants (id, name, status, settings, provisioning_status)
+VALUES ('cab2997-proof', 'CAB-2997 policy proof', 'active', '{}', 'ready');
+
+INSERT INTO mcp_servers (
+    id, name, display_name, description, category, tenant_id, visibility,
+    requires_approval, status, created_at, updated_at
+) VALUES (
+    :'server_id', 'cab2997-proof', 'CAB-2997 native tools', 'Disposable lab catalog',
+    'tenant', 'cab2997-proof', '{"public":false}', false, 'active', now(), now()
+);
+
+INSERT INTO mcp_server_tools (
+    id, server_id, name, display_name, description, enabled, requires_approval,
+    created_at, updated_at
+) VALUES (
+    gen_random_uuid(), :'server_id', 'stoa_tools', 'Tool catalog',
+    'Read-only native gateway tool', true, false, now(), now()
+);
+
+INSERT INTO tenant_tool_permissions (
+    id, tenant_id, mcp_server_id, tool_name, allowed, created_by, created_at, updated_at
+) VALUES (
+    gen_random_uuid(), 'cab2997-proof', :'server_id', 'stoa_tools', true,
+    'cab2997-fixture', now(), now()
+);
+
+COMMIT;

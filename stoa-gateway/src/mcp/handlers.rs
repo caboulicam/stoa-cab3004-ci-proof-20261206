@@ -1,0 +1,2155 @@
+//! MCP REST Handlers
+//!
+//! REST-style endpoints for MCP tools (backward compat with non-SSE clients).
+//!
+//! Integrates all 4 CAB-1105 phases:
+//! - Phase 1: JWT auth extraction → real user context flows to native tools
+//! - Phase 2: OPA policy evaluation with real scopes/roles
+//! - Phase 3: Kafka metering emission after every tool call
+//! - Phase 4: Token optimization on responses (via X-Token-Optimization header)
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing::instrument::WithSubscriber;
+use tracing::{debug, error, instrument, warn, Instrument};
+
+use crate::auth::strong_auth::{filter_admin_scope, validate_privileged_claims};
+use crate::config::Config;
+use crate::control_plane::{
+    tool_permissions::PermissionState, ToolPermissionService, ToolProxyClient,
+};
+use crate::federation::context::allows_tool_call as federation_allows_tool_call;
+use crate::federation::FederationCache;
+use crate::guardrails::{GuardrailMetricDecision, GuardrailMetricEvent, GuardrailPolicyStore};
+use crate::mcp::tools::{Tool, ToolContext, ToolDefinition, ToolRegistry};
+use crate::metering::{
+    cost::compute_cost, ErrorSnapshot, EventStatus, GatewaySnapshot, MeteringProducerTrait,
+    ToolCallEvent,
+};
+use crate::metrics;
+use crate::optimization::{OptimizationLevel, OptimizationSettings, TokenOptimizer};
+use crate::resilience::{CircuitBreaker, FallbackAuthorizer, FallbackCaller};
+use crate::state::{AppState, PolicyCallerCtx, UacEnforcer};
+use crate::uac::Action;
+
+const MCP_GUARDRAIL_SURFACE: &str = "mcp";
+
+// === Request/Response Types ===
+
+#[derive(Debug, Deserialize)]
+pub struct ToolsListRequest {}
+
+#[derive(Debug, Serialize)]
+pub struct ToolsListResponse {
+    pub tools: Vec<ToolDefinition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ToolsCallRequest {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ToolsCallResponse {
+    pub content: Vec<ToolContent>,
+    #[serde(rename = "isError", skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ToolContent {
+    #[serde(rename = "text")]
+    Text { text: String },
+}
+
+// === Authentication Context (Phase 1) ===
+
+/// Identity used by every MCP transport. Only validated claims can populate it.
+#[derive(Clone)]
+pub(super) struct AuthContext {
+    pub(super) user_id: Option<String>,
+    pub(super) user_email: Option<String>,
+    pub(super) tenant_id: String,
+    pub(super) roles: Vec<String>,
+    pub(super) scopes: Vec<String>,
+    pub(super) raw_token: Option<String>,
+    pub(super) admin_authorization: Result<(), &'static str>,
+    pub(super) sub_account_id: Option<String>,
+    pub(super) master_account_id: Option<String>,
+    pub(super) consumer_id: String,
+}
+
+pub(crate) type AuthError = (StatusCode, &'static str);
+
+impl AuthContext {
+    fn tool_context(&self, headers: &HeaderMap, request_id: String) -> ToolContext {
+        ToolContext {
+            tenant_id: self.tenant_id.clone(),
+            user_id: self.user_id.clone(),
+            user_email: self.user_email.clone(),
+            request_id,
+            roles: self.roles.clone(),
+            scopes: self.scopes.clone(),
+            raw_token: self.raw_token.clone(),
+            admin_authorization: self.admin_authorization,
+            sub_account_id: self.sub_account_id.clone(),
+            master_account_id: self.master_account_id.clone(),
+            consumer_id: self.consumer_id.clone(),
+            from_control_plane: headers
+                .get("x-stoa-source")
+                .and_then(|value| value.to_str().ok())
+                == Some("control-plane"),
+            progress_token: None,
+            skill_instructions: None,
+        }
+    }
+}
+
+/// Authorize A2A using the same identity, CP permissions and OPA policy as MCP.
+pub(crate) async fn request_tool_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    tool_name: &str,
+) -> Result<(ToolContext, Arc<dyn Tool>), AuthError> {
+    let auth = extract_auth_context(state, headers).await?;
+    // Resolve aliases before deciding so the canonical tool is what gets
+    // authorized. An unknown name is still checked under the requested name
+    // first, so the catalogue is not disclosed to callers without permission.
+    let tool = state
+        .tool_registry
+        .get_for_tenant(tool_name, &auth.tenant_id);
+    let canonical_name = tool.as_ref().map_or(tool_name, |tool| tool.name());
+    check_tool_permission(state, &auth.tenant_id, tool_name, canonical_name)
+        .await
+        .map_err(|status| (status, "Tool call rejected"))?;
+    let tool = tool.ok_or((StatusCode::NOT_FOUND, "Tool not found"))?;
+    let mut ctx = auth.tool_context(headers, request_id(headers));
+    // A2A is a client surface; its source header cannot assert a trusted origin.
+    ctx.from_control_plane = false;
+    require_admin_action(auth.admin_authorization, tool.required_action())
+        .map_err(|reason| (StatusCode::UNAUTHORIZED, reason))?;
+    check_tool_policy(state, tool.as_ref(), &ctx)
+        .map_err(|_| (StatusCode::FORBIDDEN, "Tool call rejected"))?;
+    Ok((ctx, tool))
+}
+
+/// Shared OPA input: action and ownership come from the registered tool.
+pub(crate) fn check_tool_policy(
+    state: &AppState,
+    tool: &dyn Tool,
+    ctx: &ToolContext,
+) -> Result<(), String> {
+    check_tool_policy_with(&state.uac_enforcer, tool, ctx)
+}
+
+fn check_tool_policy_with(
+    enforcer: &UacEnforcer,
+    tool: &dyn Tool,
+    ctx: &ToolContext,
+) -> Result<(), String> {
+    enforcer.check_with_context(
+        PolicyCallerCtx {
+            resource_tenant_id: tool.tenant_id().map(str::to_string),
+            user_id: ctx.user_id.clone(),
+            user_email: ctx.user_email.clone(),
+            scopes: ctx.scopes.clone(),
+            roles: ctx.roles.clone(),
+        },
+        &ctx.tenant_id,
+        tool.name(),
+        tool.required_action(),
+    )
+}
+
+/// Every transport uses the same fail-closed CP permission decision.
+///
+/// `requested_name` is the name on the wire and `canonical_name` the tool the
+/// registry resolved it to; they differ only for deprecated aliases.
+pub(crate) async fn check_tool_permission(
+    state: &AppState,
+    tenant_id: &str,
+    requested_name: &str,
+    canonical_name: &str,
+) -> Result<(), StatusCode> {
+    let permissions = state
+        .tool_permissions
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if permissions
+        .is_tool_call_allowed(
+            tenant_id,
+            state.config.mcp_tool_server_id(canonical_name),
+            requested_name,
+            canonical_name,
+        )
+        .await
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+/// Apply the same signed-policy decision as [`check_tool_permission`] without
+/// emitting a `tool_call_denied` audit warning.
+pub(crate) async fn check_tool_permission_quiet(
+    state: &AppState,
+    tenant_id: &str,
+    requested_name: &str,
+    canonical_name: &str,
+) -> Result<(), StatusCode> {
+    let permissions = state
+        .tool_permissions
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if permissions
+        .check_tool_permission_decision(
+            tenant_id,
+            state.config.mcp_tool_server_id(canonical_name),
+            requested_name,
+            canonical_name,
+        )
+        .await
+        .is_none()
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+/// Filter the tenant catalog using one signed-policy state and the quiet call decision.
+/// An unavailable decision yields an empty catalog.
+pub(super) async fn list_permitted_tools(state: &AppState, tenant_id: &str) -> Vec<ToolDefinition> {
+    let Some(permissions) = &state.tool_permissions else {
+        if state.is_standalone_dev() {
+            return state.tool_registry.list(Some(tenant_id));
+        }
+        return Vec::new();
+    };
+    if !state.config.has_mcp_tool_server_ids() {
+        return Vec::new();
+    }
+    let permission_state = permissions.permission_state_for_decision(tenant_id).await;
+    state
+        .tool_registry
+        .list(Some(tenant_id))
+        .into_iter()
+        .filter(|tool| {
+            state
+                .config
+                .mcp_tool_server_id(&tool.name)
+                .is_some_and(|id| {
+                    permission_state
+                        .deny_reason(id, &tool.name, &tool.name)
+                        .is_none()
+                })
+        })
+        .collect()
+}
+
+fn require_admin_action(
+    admin_authorization: Result<(), &'static str>,
+    action: Action,
+) -> Result<(), &'static str> {
+    match action {
+        Action::ManageTenants | Action::ManageUsers | Action::ManageContracts => {
+            admin_authorization
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Authorization dependencies for the native tool catalog, which lives inside the registry.
+pub struct ToolCatalogAuthorization {
+    tool_permissions: Option<Arc<ToolPermissionService>>,
+    mcp_server_id: Option<String>,
+    mcp_tool_server_ids: BTreeMap<String, String>,
+    guardrail_policy_store: Arc<GuardrailPolicyStore>,
+    uac_enforcer: Arc<UacEnforcer>,
+    federation_cache: Arc<FederationCache>,
+    federation_enabled: bool,
+    standalone_dev: bool,
+}
+
+struct CatalogAccess {
+    permissions: Option<PermissionState>,
+    federation: CatalogFederationAccess,
+}
+
+enum CatalogFederationAccess {
+    Unrestricted,
+    SubAccount(Option<HashSet<String>>),
+}
+
+impl CatalogFederationAccess {
+    fn allows(&self, name: &str) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::SubAccount(allowlist) => {
+                allowlist.as_ref().is_some_and(|tools| tools.contains(name))
+            }
+        }
+    }
+}
+
+impl ToolCatalogAuthorization {
+    pub fn from_state(state: &AppState) -> Self {
+        Self {
+            tool_permissions: state.tool_permissions.clone(),
+            mcp_server_id: state.config.mcp_server_id.clone(),
+            mcp_tool_server_ids: state.config.mcp_tool_server_ids.clone(),
+            guardrail_policy_store: state.guardrail_policy_store.clone(),
+            uac_enforcer: state.uac_enforcer.clone(),
+            federation_cache: state.federation_cache.clone(),
+            federation_enabled: state.config.federation_enabled,
+            standalone_dev: state.is_standalone_dev(),
+        }
+    }
+
+    pub(super) async fn list_permitted(
+        &self,
+        registry: &ToolRegistry,
+        ctx: &ToolContext,
+    ) -> Vec<Arc<dyn Tool>> {
+        let quiet = tracing::Dispatch::none();
+        let Some(access) = self.load_access(ctx, &quiet).await else {
+            return Vec::new();
+        };
+
+        tracing::dispatcher::with_default(&quiet, || {
+            registry
+                .list_tools(Some(&ctx.tenant_id))
+                .into_iter()
+                .filter(|tool| self.is_permitted(&access, ctx, tool.name(), tool.as_ref()))
+                .collect()
+        })
+    }
+
+    pub(super) async fn get_permitted(
+        &self,
+        registry: &ToolRegistry,
+        ctx: &ToolContext,
+        requested: &str,
+    ) -> Option<Arc<dyn Tool>> {
+        let quiet = tracing::Dispatch::none();
+        let access = self.load_access(ctx, &quiet).await?;
+
+        tracing::dispatcher::with_default(&quiet, || {
+            registry
+                .get_for_tenant(requested, &ctx.tenant_id)
+                .filter(|tool| self.is_permitted(&access, ctx, requested, tool.as_ref()))
+        })
+    }
+
+    async fn load_access(
+        &self,
+        ctx: &ToolContext,
+        quiet: &tracing::Dispatch,
+    ) -> Option<CatalogAccess> {
+        // The execution dependencies can log tool names, identity details or policy output.
+        // Catalog filtering uses their decisions without those diagnostics.
+        let permissions = match &self.tool_permissions {
+            Some(service) => {
+                match service
+                    .permission_state_for_decision(&ctx.tenant_id)
+                    .with_subscriber(quiet.clone())
+                    .await
+                {
+                    state @ PermissionState::Fresh { .. } => Some(state),
+                    _ => return None,
+                }
+            }
+            None if self.standalone_dev => None,
+            None => return None,
+        };
+
+        let federation = match (
+            self.federation_enabled,
+            ctx.sub_account_id.as_deref(),
+            ctx.master_account_id.as_deref(),
+        ) {
+            (true, Some(sub_id), Some(master_id)) => CatalogFederationAccess::SubAccount(
+                self.federation_cache
+                    .get_allowed_tools(sub_id, &ctx.tenant_id, master_id)
+                    .with_subscriber(quiet.clone())
+                    .await,
+            ),
+            (true, Some(_), None) => return None,
+            _ => CatalogFederationAccess::Unrestricted,
+        };
+
+        Some(CatalogAccess {
+            permissions,
+            federation,
+        })
+    }
+
+    fn is_permitted(
+        &self,
+        access: &CatalogAccess,
+        ctx: &ToolContext,
+        requested: &str,
+        tool: &dyn Tool,
+    ) -> bool {
+        let canonical = tool.name();
+        let name_allowed = |name| {
+            access.federation.allows(name)
+                && self
+                    .guardrail_policy_store
+                    .is_tool_allowed(&ctx.tenant_id, name)
+        };
+        access.permissions.as_ref().is_none_or(|state| {
+            Config::resolve_mcp_tool_server_id(
+                self.mcp_server_id.as_deref(),
+                &self.mcp_tool_server_ids,
+                canonical,
+            )
+            .is_some_and(|id| state.deny_reason(id, requested, canonical).is_none())
+        }) && name_allowed(canonical)
+            && (requested == canonical || name_allowed(requested))
+            && require_admin_action(ctx.admin_authorization, tool.required_action()).is_ok()
+            && check_tool_policy_with(&self.uac_enforcer, tool, ctx).is_ok()
+    }
+}
+
+/// Applies the primary call's per-tool checks to each fallback target.
+struct FallbackRequestAuthorizer<'a> {
+    state: &'a AppState,
+    auth: &'a AuthContext,
+}
+
+#[async_trait::async_trait]
+impl FallbackAuthorizer for FallbackRequestAuthorizer<'_> {
+    async fn authorize(
+        &self,
+        requested: &str,
+        tool: &dyn Tool,
+        ctx: &ToolContext,
+    ) -> Result<(), String> {
+        if let (true, Some(sub_id), Some(master_id)) = (
+            self.state.config.federation_enabled,
+            self.auth.sub_account_id.as_deref(),
+            self.auth.master_account_id.as_deref(),
+        ) {
+            let allowed_tools = self
+                .state
+                .federation_cache
+                .get_allowed_tools(sub_id, &ctx.tenant_id, master_id)
+                .await;
+            if !federation_allows_tool_call(allowed_tools.as_ref(), requested, tool.name()) {
+                metrics::record_federation_request(sub_id, master_id, "denied");
+                return Err(format!("'{requested}' is not allowed for this sub-account"));
+            }
+        }
+        if !self.state.guardrail_policy_store.is_tool_call_allowed(
+            &ctx.tenant_id,
+            requested,
+            tool.name(),
+        ) {
+            return Err(format!("'{requested}' is not permitted for this tenant"));
+        }
+        check_tool_permission(self.state, &ctx.tenant_id, requested, tool.name())
+            .await
+            .map_err(|status| format!("'{requested}' tenant permission {}", status.as_u16()))?;
+        require_admin_action(self.auth.admin_authorization, tool.required_action())
+            .map_err(str::to_string)?;
+        check_tool_policy(self.state, tool, ctx)
+    }
+}
+
+/// Validate the JWT before accepting any client identity or tenant.
+/// Client tenant headers are ignored; only the verified identity supplies the tenant.
+pub(super) async fn extract_auth_context(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AuthContext, AuthError> {
+    let (claims, token) = crate::auth::tenant::request_mcp_identity(state, headers)
+        .await
+        .map_err(|error| {
+            let status = if error.error == "forbidden" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            let message = match error.message.as_str() {
+                "tenant_required" | "A tenant claim is required" => "A tenant claim is required",
+                "A subject claim is required" => "A subject claim is required",
+                "JWT validation unavailable" => "JWT authentication is unavailable",
+                "Authentication required" => "Authentication required",
+                _ if error.error == "forbidden" => "Tenant validation failed",
+                _ => "Invalid token",
+            };
+            (status, message)
+        })?;
+    let tenant = crate::auth::tenant::require_tenant(&claims)
+        .map_err(|_| (StatusCode::FORBIDDEN, "A tenant claim is required"))?;
+    let roles = claims
+        .realm_roles()
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    let mut scopes = claims
+        .scopes()
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    expand_role_scopes(&roles, &mut scopes);
+    Ok(AuthContext {
+        user_id: Some(claims.sub.clone()),
+        user_email: claims.email.clone(),
+        tenant_id: tenant.to_string(),
+        roles,
+        scopes,
+        raw_token: state
+            .config
+            .mcp_forward_user_token
+            .then(|| token.to_string())
+            .filter(|t| !t.is_empty()),
+        admin_authorization: validate_privileged_claims(&state.config, &claims),
+        sub_account_id: claims.sub_account_id.clone(),
+        master_account_id: claims.master_account_id.clone(),
+        consumer_id: claims.azp.clone().unwrap_or_else(|| "unknown".to_string()),
+    })
+}
+
+fn auth_failure((status, message): (StatusCode, impl std::fmt::Display)) -> Response {
+    let mut response = (
+        status,
+        Json(ToolsCallResponse {
+            content: vec![ToolContent::Text {
+                text: message.to_string(),
+            }],
+            is_error: Some(true),
+        }),
+    )
+        .into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            "WWW-Authenticate",
+            HeaderValue::from_static(
+                r#"Bearer resource_metadata="/.well-known/oauth-protected-resource""#,
+            ),
+        );
+    }
+    response
+}
+
+/// Expand STOA roles to OAuth scopes (ADR-012 12-Scope Model)
+///
+/// Maps Keycloak realm roles to granular STOA scopes:
+/// - cpi-admin → non-admin scopes; stoa:admin must be explicitly issued
+/// - tenant-admin → read, write, execute
+/// - devops → read, write, deploy
+/// - viewer → read only
+fn expand_role_scopes(roles: &[String], scopes: &mut Vec<String>) {
+    filter_admin_scope(roles, scopes);
+    for role in roles {
+        let extra = match role.as_str() {
+            "cpi-admin" => vec![
+                "stoa:read",
+                "stoa:write",
+                "stoa:execute",
+                "stoa:deploy",
+                "stoa:audit",
+            ],
+            "tenant-admin" | "tenant_admin" => {
+                vec!["stoa:read", "stoa:write", "stoa:execute"]
+            }
+            "devops" | "dev-ops" => vec!["stoa:read", "stoa:write", "stoa:deploy"],
+            "viewer" | "read-only" | "readonly" => vec!["stoa:read"],
+            _ => vec![],
+        };
+        for s in extra {
+            let s = s.to_string();
+            if !scopes.contains(&s) {
+                scopes.push(s);
+            }
+        }
+    }
+}
+
+/// Extract token optimization level from request header (Phase 4)
+fn extract_optimization_level(headers: &HeaderMap) -> OptimizationLevel {
+    headers
+        .get("X-Token-Optimization")
+        .and_then(|v| v.to_str().ok())
+        .map(OptimizationLevel::from_str)
+        .unwrap_or(OptimizationLevel::None)
+}
+
+// === REST v1 Request/Response Types ===
+
+#[derive(Debug, Deserialize)]
+pub struct RestToolInvokeRequest {
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+// === Handlers ===
+
+/// GET /mcp/v1/tools — REST-style tool listing (no body required)
+///
+/// Returns a flat JSON array of tool definitions.
+/// Used by demo scripts and simple HTTP clients (non-SSE).
+#[instrument(
+    name = "mcp.v1.tools.list",
+    skip(state, headers),
+    fields(
+        otel.kind = "server",
+        tenant_id = tracing::field::Empty,
+        stoa.tenant_id = tracing::field::Empty,
+    )
+)]
+pub async fn mcp_rest_tools_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let auth = match extract_auth_context(&state, &headers).await {
+        Ok(auth) => auth,
+        Err(error) => return auth_failure(error),
+    };
+    tracing::Span::current().record("tenant_id", auth.tenant_id.as_str());
+    tracing::Span::current().record("stoa.tenant_id", auth.tenant_id.as_str());
+    debug!(tenant_id = %auth.tenant_id, "REST v1: listing MCP tools");
+
+    // CAB-1317: stale-while-revalidate — return cached immediately, refresh in background
+    // CAB-1558: thundering herd prevention — only one refresh per tenant at a time
+    let ttl = Duration::from_secs(state.config.tool_refresh_ttl_secs);
+    if let Some(cp) = state.control_plane.clone() {
+        if state.tool_registry.is_stale(&auth.tenant_id, ttl)
+            && state.tool_registry.try_start_refresh(&auth.tenant_id)
+        {
+            let registry = state.tool_registry.clone();
+            let tenant_id = auth.tenant_id.clone();
+            let cb = state.cp_circuit_breaker.clone();
+            tokio::spawn(async move {
+                debug!(tenant_id = %tenant_id, "Background tool refresh (stale-while-revalidate)");
+                if let Err(e) = refresh_tenant_tools(&registry, &cp, cb, &tenant_id).await {
+                    warn!(tenant_id = %tenant_id, error = %e, "Background tool refresh failed");
+                }
+                registry.finish_refresh(&tenant_id);
+            });
+        }
+    }
+
+    let tools = list_permitted_tools(&state, &auth.tenant_id).await;
+    Json(tools).into_response()
+}
+
+/// POST /mcp/v1/tools/invoke — REST-style tool invocation
+///
+/// Accepts `{"tool": "name", "arguments": {...}}` and delegates to the
+/// same execution pipeline as POST /mcp/tools/call (auth, OPA, metering).
+#[instrument(
+    name = "mcp.v1.tools.invoke",
+    skip(state, headers, request),
+    fields(
+        otel.kind = "server",
+        tenant_id = tracing::field::Empty,
+        stoa.tenant_id = tracing::field::Empty,
+        tool_name = tracing::field::Empty,
+    )
+)]
+pub async fn mcp_rest_tools_invoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RestToolInvokeRequest>,
+) -> impl IntoResponse {
+    // Delegate to the existing mcp_tools_call pipeline via internal conversion
+    let call_request = ToolsCallRequest {
+        name: request.tool,
+        arguments: request.arguments,
+    };
+    mcp_tools_call(State(state), headers, Json(call_request)).await
+}
+
+/// POST /mcp/tools/list - List available tools
+#[instrument(
+    name = "mcp.tools.list",
+    skip(state, headers, _request),
+    fields(
+        otel.kind = "server",
+        tenant_id = tracing::field::Empty,
+        stoa.tenant_id = tracing::field::Empty,
+    )
+)]
+pub async fn mcp_tools_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(_request): Json<ToolsListRequest>,
+) -> impl IntoResponse {
+    let auth = match extract_auth_context(&state, &headers).await {
+        Ok(auth) => auth,
+        Err(error) => return auth_failure(error),
+    };
+    tracing::Span::current().record("tenant_id", auth.tenant_id.as_str());
+    tracing::Span::current().record("stoa.tenant_id", auth.tenant_id.as_str());
+
+    debug!(tenant_id = %auth.tenant_id, "Listing MCP tools");
+
+    // CAB-1317: stale-while-revalidate — return cached immediately, refresh in background
+    // CAB-1558: thundering herd prevention — only one refresh per tenant at a time
+    let ttl = Duration::from_secs(state.config.tool_refresh_ttl_secs);
+    if let Some(cp) = state.control_plane.clone() {
+        if state.tool_registry.is_stale(&auth.tenant_id, ttl)
+            && state.tool_registry.try_start_refresh(&auth.tenant_id)
+        {
+            let registry = state.tool_registry.clone();
+            let tenant_id = auth.tenant_id.clone();
+            let cb = state.cp_circuit_breaker.clone();
+            tokio::spawn(async move {
+                debug!(tenant_id = %tenant_id, "Background tool refresh (stale-while-revalidate)");
+                if let Err(e) = refresh_tenant_tools(&registry, &cp, cb, &tenant_id).await {
+                    warn!(tenant_id = %tenant_id, error = %e, "Background tool refresh failed");
+                }
+                registry.finish_refresh(&tenant_id);
+            });
+        }
+    }
+
+    let tools = list_permitted_tools(&state, &auth.tenant_id).await;
+
+    Json(ToolsListResponse {
+        tools,
+        next_cursor: None,
+    })
+    .into_response()
+}
+
+/// Record HTTP status on the current OTel span (CAB-1997).
+/// Call before returning from any handler with an `#[instrument]` span that
+/// declares `http.status_code = tracing::field::Empty`.
+fn record_span_status(code: u16) {
+    let span = tracing::Span::current();
+    span.record("http.status_code", code);
+    if code >= 500 {
+        span.record("otel.status_code", "ERROR");
+        span.record("otel.status_message", &format!("HTTP {code}") as &str);
+    } else {
+        span.record("otel.status_code", "OK");
+    }
+}
+
+/// Helper to add rate limit headers to a response.
+fn with_rate_limit_headers(
+    status: StatusCode,
+    body: Json<ToolsCallResponse>,
+    rate_result: &crate::rate_limit::RateLimitResult,
+) -> Response {
+    let mut response = (status, body).into_response();
+
+    // Add rate limit headers
+    for (key, value) in rate_result.headers() {
+        if let Ok(header_value) = HeaderValue::from_str(&value) {
+            response.headers_mut().insert(key, header_value);
+        }
+    }
+
+    response
+}
+
+/// POST /mcp/tools/call - Execute a tool
+///
+/// Full execution pipeline (CAB-1105 Phases 1-4):
+/// 1. JWT auth extraction (Phase 1)
+/// 2. Rate limit check
+/// 3. OPA policy evaluation (Phase 2)
+/// 4. Tool execution
+/// 5. Metering emission (Phase 3)
+/// 6. Token optimization (Phase 4)
+pub async fn mcp_tools_call(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ToolsCallRequest>,
+) -> Response {
+    mcp_tools_call_with_auth(state, headers, request, None).await
+}
+
+pub(super) fn request_id(headers: &HeaderMap) -> String {
+    headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+#[instrument(
+    name = "mcp.tools.call",
+    skip(state, headers, request, auth),
+    fields(
+        otel.kind = "server",
+        tenant_id = tracing::field::Empty,
+        stoa.tenant_id = tracing::field::Empty,
+        tool_name = tracing::field::Empty,
+        user_id = tracing::field::Empty,
+        http.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        otel.status_message = tracing::field::Empty,
+        process.rss_bytes = tracing::field::Empty,
+        process.fd_count = tracing::field::Empty,
+        process.thread_count = tracing::field::Empty,
+        upstream.cb_state = tracing::field::Empty,
+    )
+)]
+pub(super) async fn mcp_tools_call_with_auth(
+    state: AppState,
+    headers: HeaderMap,
+    request: ToolsCallRequest,
+    auth: Option<AuthContext>,
+) -> Response {
+    let request_id = request_id(&headers);
+    let mut response =
+        mcp_tools_call_inner(state, headers, request, auth, request_id.clone()).await;
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    record_span_status(response.status().as_u16());
+    response
+}
+
+async fn mcp_tools_call_inner(
+    state: AppState,
+    headers: HeaderMap,
+    request: ToolsCallRequest,
+    auth: Option<AuthContext>,
+    request_id: String,
+) -> Response {
+    let start = Instant::now();
+    let request_size = serde_json::to_string(&request.arguments)
+        .map(|s| s.len() as u64)
+        .unwrap_or(0);
+
+    // Phase 1: Extract JWT auth context
+    let auth = match auth {
+        Some(auth) => auth,
+        None => match extract_auth_context(&state, &headers).await {
+            Ok(auth) => auth,
+            Err(error) => return auth_failure(error),
+        },
+    };
+    let t_auth = start.elapsed();
+    let deployment_mode = state.config.gateway_mode.to_string();
+
+    // Enrich span with UAC attributes for OTel export (CAB-1374)
+    let current_span = tracing::Span::current();
+    current_span.record("tenant_id", auth.tenant_id.as_str());
+    current_span.record("stoa.tenant_id", auth.tenant_id.as_str());
+    current_span.record("tool_name", request.name.as_str());
+    if let Some(ref uid) = auth.user_id {
+        current_span.record("user_id", uid.as_str());
+    }
+    // Snapshot process metrics as span attributes (CAB-1997)
+    current_span.record("process.rss_bytes", crate::memory::read_rss_bytes());
+    current_span.record("process.fd_count", crate::memory::read_fd_count());
+    current_span.record("process.thread_count", crate::memory::read_thread_count());
+
+    debug!(
+        tenant_id = %auth.tenant_id,
+        tool = %request.name,
+        request_id = %request_id,
+        user = ?auth.user_id,
+        scopes = ?auth.scopes,
+        "Executing MCP tool"
+    );
+
+    // A configured signer trust set that is not loaded denies before any Control Plane request.
+    if matches!(&state.tool_permissions, Some(p) if p.trust_set_not_loaded()) {
+        record_tool_denial(
+            &auth,
+            &request.name,
+            &request_id,
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "trust_set_not_loaded",
+        );
+        let message = format!("Tool '{}' is not allowed for this tenant", request.name);
+        return auth_failure((StatusCode::FORBIDDEN, message));
+    }
+
+    // Get tool from registry (CAB-1558: skip sync refresh if cache was ever loaded)
+    let tool = match state
+        .tool_registry
+        .get_for_tenant(&request.name, &auth.tenant_id)
+    {
+        Some(t) => t,
+        None => {
+            // CAB-1558: Only do sync refresh if tenant was NEVER loaded.
+            // If cache exists (even stale), return 404 immediately — background
+            // stale-while-revalidate handles refresh without blocking the request.
+            // This prevents retry storms under load (3 VUs × 15 iterations = 45
+            // blocking HTTP calls to CP that previously caused p95 > 1s).
+            let ttl = Duration::from_secs(state.config.tool_refresh_ttl_secs);
+            if let Some(cp) = state.control_plane.as_ref().filter(|_| {
+                !state.tool_registry.has_been_loaded(&auth.tenant_id)
+                    && state.tool_registry.is_stale(&auth.tenant_id, ttl)
+            }) {
+                debug!(
+                    tool = %request.name,
+                    tenant_id = %auth.tenant_id,
+                    "Tool not found, attempting sync refresh (tenant never loaded)"
+                );
+                let _ = refresh_tenant_tools(
+                    &state.tool_registry,
+                    cp,
+                    state.cp_circuit_breaker.clone(),
+                    &auth.tenant_id,
+                )
+                .await;
+                // Retry lookup after refresh
+                if let Some(t) = state
+                    .tool_registry
+                    .get_for_tenant(&request.name, &auth.tenant_id)
+                {
+                    t
+                } else {
+                    warn!(tool = %request.name, "Tool not found (after sync refresh)");
+                    metrics::record_tool_call(
+                        &request.name,
+                        &auth.tenant_id,
+                        "not_found",
+                        0.0,
+                        &auth.consumer_id,
+                    );
+                    emit_metering_event(
+                        &state,
+                        &auth,
+                        &request.name,
+                        "Read",
+                        EventStatus::NotFound,
+                        CallTiming {
+                            start,
+                            t_gateway_ms: 0,
+                        },
+                        EventSizes {
+                            request: request_size,
+                            response: 0,
+                        },
+                    );
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(ToolsCallResponse {
+                            content: vec![ToolContent::Text {
+                                text: format!("Tool '{}' not found", request.name),
+                            }],
+                            is_error: Some(true),
+                        }),
+                    )
+                        .into_response();
+                }
+            } else {
+                warn!(tool = %request.name, "Tool not found (cache loaded, no sync refresh)");
+                metrics::record_tool_call(
+                    &request.name,
+                    &auth.tenant_id,
+                    "not_found",
+                    0.0,
+                    &auth.consumer_id,
+                );
+                emit_metering_event(
+                    &state,
+                    &auth,
+                    &request.name,
+                    "Read",
+                    EventStatus::NotFound,
+                    CallTiming {
+                        start,
+                        t_gateway_ms: 0,
+                    },
+                    EventSizes {
+                        request: request_size,
+                        response: 0,
+                    },
+                );
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(ToolsCallResponse {
+                        content: vec![ToolContent::Text {
+                            text: format!("Tool '{}' not found", request.name),
+                        }],
+                        is_error: Some(true),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    // CAB-1362: Federation tool allow-list enforcement
+    // CAB-1371: Sub-account rate limiting + federation metrics
+    let is_federation_request = state.config.federation_enabled
+        && auth.sub_account_id.is_some()
+        && auth.master_account_id.is_some();
+
+    if is_federation_request {
+        let sub_id = auth.sub_account_id.as_ref().expect("checked above");
+        let master_id = auth.master_account_id.as_ref().expect("checked above");
+        let allowed_tools = state
+            .federation_cache
+            .get_allowed_tools(sub_id, &auth.tenant_id, master_id)
+            .await;
+        if !federation_allows_tool_call(allowed_tools.as_ref(), &request.name, tool.name()) {
+            warn!(
+                tool = %request.name,
+                sub_account_id = %sub_id,
+                "Federation: tool not in sub-account allow-list"
+            );
+            metrics::record_federation_request(sub_id, master_id, "denied");
+            emit_metering_event(
+                &state,
+                &auth,
+                &request.name,
+                &format!("{:?}", tool.required_action()),
+                EventStatus::PolicyDenied,
+                CallTiming {
+                    start,
+                    t_gateway_ms: 0,
+                },
+                EventSizes {
+                    request: request_size,
+                    response: 0,
+                },
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ToolsCallResponse {
+                    content: vec![ToolContent::Text {
+                        text: format!("Tool '{}' not allowed for this sub-account", request.name),
+                    }],
+                    is_error: Some(true),
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    // Check rate limit (CAB-1371: per-sub-account isolation for federation requests)
+    let rate_result = if is_federation_request {
+        let sub_id = auth.sub_account_id.as_ref().expect("checked above");
+        state
+            .rate_limiter
+            .check_sub_account(&auth.tenant_id, sub_id)
+    } else {
+        state.rate_limiter.check(&auth.tenant_id)
+    };
+    if !rate_result.allowed {
+        record_mcp_guardrail_metric_event(
+            &deployment_mode,
+            GuardrailMetricEvent {
+                guardrail: "rate_limit",
+                decision: GuardrailMetricDecision::Block,
+            },
+        );
+        warn!(tenant_id = %auth.tenant_id, "Rate limit exceeded");
+        metrics::record_rate_limit_hit(&auth.tenant_id);
+        if is_federation_request {
+            let sub_id = auth.sub_account_id.as_ref().expect("checked above");
+            let master_id = auth.master_account_id.as_ref().expect("checked above");
+            metrics::record_federation_request(sub_id, master_id, "rate_limited");
+        }
+        emit_metering_event(
+            &state,
+            &auth,
+            &request.name,
+            &format!("{:?}", tool.required_action()),
+            EventStatus::RateLimited,
+            CallTiming {
+                start,
+                t_gateway_ms: 0,
+            },
+            EventSizes {
+                request: request_size,
+                response: 0,
+            },
+        );
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ToolsCallResponse {
+                content: vec![ToolContent::Text {
+                    text: "Rate limit exceeded".to_string(),
+                }],
+                is_error: Some(true),
+            }),
+        )
+            .into_response();
+    }
+    record_mcp_guardrail_metric_event(
+        &deployment_mode,
+        GuardrailMetricEvent {
+            guardrail: "rate_limit",
+            decision: GuardrailMetricDecision::Allow,
+        },
+    );
+
+    // CAB-1337 Phase 3: Tool allowlist check (per-tenant GuardrailPolicy)
+    if !state.guardrail_policy_store.is_tool_call_allowed(
+        &auth.tenant_id,
+        &request.name,
+        tool.name(),
+    ) {
+        warn!(
+            tenant = %auth.tenant_id,
+            tool = %request.name,
+            "Tool execution blocked by GuardrailPolicy allowlist"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ToolsCallResponse {
+                content: vec![ToolContent::Text {
+                    text: format!("Tool '{}' is not permitted for this tenant", request.name),
+                }],
+                is_error: Some(true),
+            }),
+        )
+            .into_response();
+    }
+
+    // Tenant tool permission check (replaces circular CP-API proxy)
+    // Fetches permissions from CP-API and caches locally (60s TTL).
+    // Fail-closed: only fresh explicit allow entries can execute, on both
+    // the requested name and the canonical tool it resolved to.
+    let permission =
+        check_tool_permission(&state, &auth.tenant_id, &request.name, tool.name()).await;
+    if permission == Err(StatusCode::FORBIDDEN) {
+        warn!(
+            tenant = %auth.tenant_id,
+            tool = %request.name,
+            "Tool execution denied by tenant tool permissions"
+        );
+        metrics::record_tool_call(
+            &request.name,
+            &auth.tenant_id,
+            "permission_denied",
+            start.elapsed().as_secs_f64(),
+            &auth.consumer_id,
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ToolsCallResponse {
+                content: vec![ToolContent::Text {
+                    text: format!("Tool '{}' is not allowed for this tenant", request.name),
+                }],
+                is_error: Some(true),
+            }),
+        )
+            .into_response();
+    }
+
+    if permission == Err(StatusCode::SERVICE_UNAVAILABLE) {
+        record_tool_denial(
+            &auth,
+            &request.name,
+            &request_id,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Tenant tool permissions unavailable",
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ToolsCallResponse {
+                content: vec![ToolContent::Text {
+                    text: "Tenant tool permissions unavailable".to_string(),
+                }],
+                is_error: Some(true),
+            }),
+        )
+            .into_response();
+    }
+
+    // CAB-707: Guardrails check (PII + prompt injection)
+    // CAB-1337: Extended with content filtering + per-tenant policy (Phase 3)
+    let _guardrails_span = tracing::info_span!("policy.guardrails",
+        otel.kind = "internal",
+        guardrails.tool = %request.name,
+        guardrails.action = tracing::field::Empty,
+        guardrails.reason = tracing::field::Empty,
+    )
+    .entered();
+    let global_guardrails_cfg = crate::guardrails::GuardrailsConfig {
+        pii_enabled: state.config.guardrails_pii_enabled,
+        pii_redact: state.config.guardrails_pii_redact,
+        injection_enabled: state.config.guardrails_injection_enabled,
+        content_filter_enabled: state.config.guardrails_content_filter_enabled,
+        prompt_guard_enabled: state.config.prompt_guard_enabled,
+        prompt_guard_action: state.config.prompt_guard_action,
+    };
+    let guardrails_cfg = state
+        .guardrail_policy_store
+        .resolve(&auth.tenant_id, &global_guardrails_cfg);
+    // Track guardrail action for X-Stoa-Guardrail response header
+    let mut guardrail_action: Option<&str> = None;
+    let (guardrails_outcome, guardrail_metric_events) =
+        crate::guardrails::check_request_with_metric_events(
+            &guardrails_cfg,
+            &request.name,
+            &request.arguments,
+        );
+    record_mcp_guardrail_metric_events(&deployment_mode, &guardrail_metric_events);
+    let arguments = match guardrails_outcome {
+        crate::guardrails::GuardrailsOutcome::Pass => {
+            tracing::Span::current().record("guardrails.action", "pass");
+            request.arguments.clone()
+        }
+        crate::guardrails::GuardrailsOutcome::Redacted(redacted) => {
+            metrics::record_guardrails_pii("redacted");
+            warn!(tool = %request.name, "PII detected and redacted in arguments");
+            tracing::Span::current().record("guardrails.action", "pii-redacted");
+            guardrail_action = Some("pii-redacted");
+            redacted
+        }
+        crate::guardrails::GuardrailsOutcome::Sensitive { rule, category } => {
+            metrics::record_guardrails_content_filter("sensitive", category);
+            warn!(tool = %request.name, rule = %rule, category = %category, "Content filter: sensitive content detected, request allowed");
+            tracing::Span::current().record("guardrails.action", "content-flagged");
+            tracing::Span::current()
+                .record("guardrails.reason", &format!("{rule}: {category}") as &str);
+            guardrail_action = Some("content-flagged");
+            request.arguments.clone()
+        }
+        crate::guardrails::GuardrailsOutcome::Blocked(reason) => {
+            if reason.contains("injection") {
+                metrics::record_guardrails_injection(&request.name);
+            } else if reason.contains("content filter") {
+                // Extract category from reason string "Content blocked by content filter [rule: X, category: Y]"
+                let category = reason
+                    .split("category: ")
+                    .nth(1)
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or("unknown");
+                metrics::record_guardrails_content_filter("blocked", category);
+            } else {
+                metrics::record_guardrails_pii("blocked");
+            }
+            tracing::Span::current().record("guardrails.action", "blocked");
+            tracing::Span::current().record("guardrails.reason", reason.as_str());
+            record_tool_denial(
+                &auth,
+                &request.name,
+                &request_id,
+                StatusCode::BAD_REQUEST,
+                "guardrail",
+                &reason,
+            );
+            let mut resp = (
+                StatusCode::BAD_REQUEST,
+                Json(ToolsCallResponse {
+                    content: vec![ToolContent::Text {
+                        text: format!("Request blocked: {reason}"),
+                    }],
+                    is_error: Some(true),
+                }),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                "x-stoa-guardrail",
+                axum::http::HeaderValue::from_static("blocked"),
+            );
+            return resp;
+        }
+    };
+    drop(_guardrails_span);
+
+    // CAB-1337 Phase 2: Token budget pre-execution check
+    if let Some(ref tracker) = state.token_budget {
+        match tracker.check_budget(&auth.tenant_id) {
+            crate::guardrails::BudgetStatus::Exceeded => {
+                metrics::record_token_budget_exceeded(&auth.tenant_id);
+                let remaining_secs = tracker.window_remaining_secs(&auth.tenant_id);
+                warn!(
+                    tenant = %auth.tenant_id,
+                    tool = %request.name,
+                    remaining_secs = remaining_secs,
+                    "Token budget exceeded — request rejected"
+                );
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(ToolsCallResponse {
+                        content: vec![ToolContent::Text {
+                            text: format!("Token budget exceeded. Resets in {remaining_secs}s."),
+                        }],
+                        is_error: Some(true),
+                    }),
+                )
+                    .into_response();
+            }
+            crate::guardrails::BudgetStatus::Warning { pct } => {
+                warn!(
+                    tenant = %auth.tenant_id,
+                    pct = pct,
+                    "Token budget warning: {}% used", pct
+                );
+            }
+            crate::guardrails::BudgetStatus::OK => {}
+        }
+        let input_tokens = crate::guardrails::estimate_json(&arguments);
+        tracker.record_usage(&auth.tenant_id, input_tokens);
+        metrics::record_token_budget_usage(&auth.tenant_id, "input", input_tokens);
+    }
+
+    // CAB-1456: Department budget enforcement
+    // Currently tenant_id == department_id (1:1 mapping). When multi-department
+    // tenants are supported, resolve department_id from a tenant→dept mapping.
+    if let Some(ref budget_cache) = state.budget_cache {
+        let dept_id = auth.tenant_id.as_str();
+        budget_cache.track_department(dept_id);
+        if budget_cache.is_over_budget(dept_id) {
+            warn!(
+                department_id = %dept_id,
+                tool = %request.name,
+                "Department budget exceeded"
+            );
+            metrics::record_tool_call(
+                &request.name,
+                &auth.tenant_id,
+                "budget_exceeded",
+                start.elapsed().as_secs_f64(),
+                &auth.consumer_id,
+            );
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ToolsCallResponse {
+                    content: vec![ToolContent::Text {
+                        text: "Department budget exceeded. Contact your administrator.".to_string(),
+                    }],
+                    is_error: Some(true),
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    // Resolve tool-specific skill instructions (CAB-1365)
+    let skill_instructions = if state.config.skill_context_enabled {
+        let resolved = state.skill_resolver.resolve(
+            &auth.tenant_id,
+            Some(&request.name),
+            auth.user_email.as_deref(),
+        );
+        if resolved.is_empty() {
+            None
+        } else {
+            let merged: String = resolved
+                .iter()
+                .filter_map(|s| s.instructions.as_deref())
+                .filter(|i| !i.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if merged.is_empty() {
+                None
+            } else {
+                // Truncate to configured max bytes (CAB-1365 context size limit)
+                let max = state.config.skill_context_max_bytes;
+                if merged.len() > max {
+                    // Stable equivalent of floor_char_boundary(max): scan back for a valid
+                    // UTF-8 char boundary at or before `max` bytes.
+                    let idx = (0..=max)
+                        .rev()
+                        .find(|&i| merged.is_char_boundary(i))
+                        .unwrap_or(0);
+                    let truncated = &merged[..idx];
+                    Some(truncated.to_string())
+                } else {
+                    Some(merged)
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    // Build tool context with real JWT claims (Phase 1)
+    let mut ctx = auth.tool_context(&headers, request_id.clone());
+    ctx.skill_instructions = skill_instructions;
+
+    // Phase 2: OPA policy evaluation with real scopes/roles
+    let required_action = tool.required_action();
+    if let Err(reason) = require_admin_action(auth.admin_authorization, required_action) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                "WWW-Authenticate",
+                "Bearer error=\"insufficient_user_authentication\"",
+            )],
+            Json(serde_json::json!({"error": reason})),
+        )
+            .into_response();
+    }
+
+    let _opa_span = tracing::info_span!("policy.opa", otel.kind = "internal").entered();
+    let t_policy_start = Instant::now();
+    if let Err(e) = check_tool_policy(&state, tool.as_ref(), &ctx) {
+        let t_gateway = start.elapsed().as_millis() as u64;
+        warn!(
+            tool = %request.name,
+            action = ?required_action,
+            tenant = %auth.tenant_id,
+            "UAC policy denied: {}",
+            e
+        );
+        emit_metering_event(
+            &state,
+            &auth,
+            &request.name,
+            &format!("{:?}", required_action),
+            EventStatus::PolicyDenied,
+            CallTiming {
+                start,
+                t_gateway_ms: t_gateway,
+            },
+            EventSizes {
+                request: request_size,
+                response: 0,
+            },
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ToolsCallResponse {
+                content: vec![ToolContent::Text {
+                    text: format!("Permission denied: {}", e),
+                }],
+                is_error: Some(true),
+            }),
+        )
+            .into_response();
+    }
+    let t_policy = t_policy_start.elapsed();
+    drop(_opa_span);
+
+    // Phase 6: Check semantic cache for read-only tools
+    let annotations = tool.definition().annotations;
+    let is_read_only = annotations
+        .as_ref()
+        .and_then(|a| a.read_only_hint)
+        .unwrap_or(false);
+
+    if is_read_only {
+        let cache_result = async {
+            state
+                .semantic_cache
+                .get(&request.name, &auth.tenant_id, &request.arguments)
+                .await
+        }
+        .instrument(tracing::info_span!(
+            "cache.semantic",
+            otel.kind = "internal",
+            cache.op = "get"
+        ))
+        .await;
+        if let Some(cached) = cache_result {
+            let t_gateway_ms = (t_auth + t_policy).as_millis() as u64;
+            metrics::record_tool_call(
+                &request.name,
+                &auth.tenant_id,
+                "cache_hit",
+                start.elapsed().as_secs_f64(),
+                &auth.consumer_id,
+            );
+            emit_metering_event(
+                &state,
+                &auth,
+                &request.name,
+                &format!("{:?}", required_action),
+                EventStatus::Success,
+                CallTiming {
+                    start,
+                    t_gateway_ms,
+                },
+                EventSizes {
+                    request: request_size,
+                    response: cached.result.to_string().len() as u64,
+                },
+            );
+            let text = serde_json::to_string_pretty(&cached.result)
+                .unwrap_or_else(|_| cached.result.to_string());
+            return (
+                StatusCode::OK,
+                Json(ToolsCallResponse {
+                    content: vec![ToolContent::Text { text }],
+                    is_error: None,
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    // CAB-1317: Per-tool circuit breaker — fast-fail if tool backend is unhealthy
+    let tool_cb_key = format!("tool:{}", request.name);
+    let tool_cb = state.circuit_breakers.get_or_create(&tool_cb_key);
+    let cb_allowed = {
+        let _cb_span =
+            tracing::info_span!("resilience.circuit_breaker", otel.kind = "internal").entered();
+        tool_cb.allow_request()
+    };
+    if !cb_allowed {
+        record_tool_denial(
+            &auth,
+            &request.name,
+            &request_id,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            &format!(
+                "Tool '{}' is temporarily unavailable (circuit breaker open)",
+                request.name
+            ),
+        );
+        metrics::record_tool_call(
+            &request.name,
+            &auth.tenant_id,
+            "circuit_open",
+            0.0,
+            &auth.consumer_id,
+        );
+        return with_rate_limit_headers(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ToolsCallResponse {
+                content: vec![ToolContent::Text {
+                    text: format!(
+                        "Tool '{}' is temporarily unavailable (circuit breaker open)",
+                        request.name
+                    ),
+                }],
+                is_error: Some(true),
+            }),
+            &rate_result,
+        );
+    }
+
+    // Record circuit breaker state as span attribute (CAB-1997)
+    current_span.record(
+        "upstream.cb_state",
+        if cb_allowed { "closed" } else { "open" },
+    );
+
+    // Execute tool (measure backend time separately)
+    let t_backend_start = Instant::now();
+    let primary_result = tool.execute(arguments.clone(), &ctx).await;
+
+    // Record success/failure on per-tool circuit breaker
+    match &primary_result {
+        Ok(_) => tool_cb.record_success(),
+        Err(_) => tool_cb.record_failure(),
+    }
+
+    // CAB-708: Fallback chain — try alternate providers if primary failed.
+    // Each target is authorized like the primary call before it runs.
+    let result = crate::resilience::execute_or_direct(
+        &state.fallback_chain,
+        &state.circuit_breakers,
+        &state.tool_registry,
+        &request.name,
+        arguments,
+        &FallbackCaller {
+            ctx: &ctx,
+            authorizer: &FallbackRequestAuthorizer {
+                state: &state,
+                auth: &auth,
+            },
+        },
+        primary_result,
+    )
+    .await;
+
+    match result {
+        Ok(result) => {
+            let duration = start.elapsed();
+            let duration_secs = duration.as_secs_f64();
+            let t_gateway_ms = (t_auth + t_policy).as_millis() as u64;
+
+            metrics::record_tool_call(
+                &request.name,
+                &auth.tenant_id,
+                "success",
+                duration_secs,
+                &auth.consumer_id,
+            );
+            if is_federation_request {
+                let sub_id = auth.sub_account_id.as_ref().expect("checked above");
+                let master_id = auth.master_account_id.as_ref().expect("checked above");
+                metrics::record_federation_request(sub_id, master_id, "success");
+            }
+
+            // Build response content
+            let content: Vec<ToolContent> = result
+                .content
+                .into_iter()
+                .map(|c| match c {
+                    crate::mcp::tools::ToolContent::Text { text } => ToolContent::Text { text },
+                    _ => ToolContent::Text {
+                        text: "[unsupported content type]".to_string(),
+                    },
+                })
+                .collect();
+
+            // Phase 4: Apply token optimization if requested
+            let _opt_span =
+                tracing::info_span!("optimization.token", otel.kind = "internal").entered();
+            let opt_level = extract_optimization_level(&headers);
+            let content = if opt_level != OptimizationLevel::None {
+                let optimizer = TokenOptimizer::new(OptimizationSettings {
+                    level: opt_level,
+                    ..Default::default()
+                });
+                content
+                    .into_iter()
+                    .map(|c| match c {
+                        ToolContent::Text { text } => {
+                            let (optimized, _stats) = optimizer.optimize_string(&text);
+                            ToolContent::Text { text: optimized }
+                        }
+                    })
+                    .collect()
+            } else {
+                content
+            };
+            drop(_opt_span);
+
+            let response_size = serde_json::to_string(&content)
+                .map(|s| s.len() as u64)
+                .unwrap_or(0);
+
+            // CAB-1337 Phase 2: Record output tokens post-execution
+            if let Some(ref tracker) = state.token_budget {
+                let output_tokens = if response_size > 0 {
+                    (response_size / 4).max(1)
+                } else {
+                    0
+                };
+                tracker.record_usage(&auth.tenant_id, output_tokens);
+                metrics::record_token_budget_usage(&auth.tenant_id, "output", output_tokens);
+            }
+
+            // Phase 6: Cache result for read-only tools
+            if is_read_only {
+                if let Some(ToolContent::Text { ref text }) = content.first() {
+                    if let Ok(json_val) = serde_json::from_str::<Value>(text) {
+                        async {
+                            state
+                                .semantic_cache
+                                .put(&request.name, &auth.tenant_id, &request.arguments, json_val)
+                                .await;
+                        }
+                        .instrument(tracing::info_span!(
+                            "cache.semantic",
+                            otel.kind = "internal",
+                            cache.op = "put"
+                        ))
+                        .await;
+                    }
+                }
+            }
+
+            // Phase 3: Emit metering event
+            {
+                let _meter_span =
+                    tracing::info_span!("metering.emit", otel.kind = "internal").entered();
+                emit_metering_event(
+                    &state,
+                    &auth,
+                    &request.name,
+                    &format!("{:?}", required_action),
+                    EventStatus::Success,
+                    CallTiming {
+                        start,
+                        t_gateway_ms,
+                    },
+                    EventSizes {
+                        request: request_size,
+                        response: response_size,
+                    },
+                );
+            }
+
+            let mut resp = (
+                StatusCode::OK,
+                Json(ToolsCallResponse {
+                    content,
+                    is_error: result.is_error,
+                }),
+            )
+                .into_response();
+            // CAB-1752: Add guardrail audit header when PII was detected/flagged
+            if let Some(action) = guardrail_action {
+                if let Ok(val) = axum::http::HeaderValue::from_str(action) {
+                    resp.headers_mut().insert("x-stoa-guardrail", val);
+                }
+            }
+            resp
+        }
+        Err(e) => {
+            let t_backend = t_backend_start.elapsed();
+            let duration = start.elapsed();
+            let t_gateway_ms = (t_auth + t_policy).as_millis() as u64;
+            let t_backend_ms = t_backend.as_millis() as u64;
+
+            error!(tool = %request.name, error = %e, "Tool execution failed");
+            metrics::record_tool_call(
+                &request.name,
+                &auth.tenant_id,
+                "error",
+                duration.as_secs_f64(),
+                &auth.consumer_id,
+            );
+            if is_federation_request {
+                let sub_id = auth.sub_account_id.as_ref().expect("checked above");
+                let master_id = auth.master_account_id.as_ref().expect("checked above");
+                metrics::record_federation_request(sub_id, master_id, "error");
+            }
+
+            // Phase 3: Emit error metering event + error snapshot
+            emit_metering_event(
+                &state,
+                &auth,
+                &request.name,
+                &format!("{:?}", required_action),
+                EventStatus::Error,
+                CallTiming {
+                    start,
+                    t_gateway_ms,
+                },
+                EventSizes {
+                    request: request_size,
+                    response: 0,
+                },
+            );
+            emit_error_snapshot(
+                &state,
+                &auth,
+                &request.name,
+                &format!("{:?}", required_action),
+                &e.to_string(),
+                500,
+                ErrorTiming {
+                    start,
+                    t_gateway_ms,
+                    t_backend_ms,
+                },
+            );
+
+            with_rate_limit_headers(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ToolsCallResponse {
+                    content: vec![ToolContent::Text {
+                        text: e.to_string(),
+                    }],
+                    is_error: Some(true),
+                }),
+                &rate_result,
+            )
+        }
+    }
+}
+
+// === Phase 3: Metering Emission ===
+
+struct CallTiming {
+    start: Instant,
+    t_gateway_ms: u64,
+}
+
+struct EventSizes {
+    request: u64,
+    response: u64,
+}
+
+struct ErrorTiming {
+    start: Instant,
+    t_gateway_ms: u64,
+    t_backend_ms: u64,
+}
+
+/// Emit a metering event (non-blocking, fire-and-forget)
+fn emit_metering_event(
+    state: &AppState,
+    auth: &AuthContext,
+    tool_name: &str,
+    action: &str,
+    status: EventStatus,
+    timing: CallTiming,
+    sizes: EventSizes,
+) {
+    if let Some(ref producer) = state.metering_producer {
+        let latency_ms = timing.start.elapsed().as_millis() as u64;
+        let t_backend_ms = latency_ms.saturating_sub(timing.t_gateway_ms);
+
+        let event = ToolCallEvent::new(
+            auth.tenant_id.clone(),
+            tool_name.to_string(),
+            action.to_string(),
+        )
+        .with_user(auth.user_id.clone(), auth.user_email.clone())
+        .with_consumer(&auth.consumer_id)
+        .with_timing(latency_ms, timing.t_gateway_ms, t_backend_ms)
+        .with_status(status)
+        .with_sizes(sizes.request, sizes.response)
+        .with_auth(auth.scopes.clone(), auth.roles.clone())
+        .with_federation(
+            auth.sub_account_id.as_deref(),
+            auth.master_account_id.as_deref(),
+        );
+
+        // CAB-1456: Billing enrichment — informational cost estimate
+        // Rough BPE approximation: ~4 bytes/token for English text.
+        // Advisory only — CP API computes authoritative billing amounts.
+        let token_count = (sizes.request + sizes.response) / 4;
+        let tool_tier = "standard";
+        let cost_microcents = compute_cost(
+            token_count,
+            timing.start.elapsed().as_millis() as u64,
+            tool_tier,
+        );
+        let event = event.with_billing(
+            Some(auth.tenant_id.as_str()),
+            token_count,
+            tool_tier,
+            cost_microcents,
+        );
+
+        producer.send_metering_event(event);
+    }
+}
+
+/// Emit an error snapshot (non-blocking, fire-and-forget)
+fn emit_error_snapshot(
+    state: &AppState,
+    auth: &AuthContext,
+    tool_name: &str,
+    action: &str,
+    error_message: &str,
+    response_status: u16,
+    timing: ErrorTiming,
+) {
+    if let Some(ref producer) = state.metering_producer {
+        let latency_ms = timing.start.elapsed().as_millis() as u64;
+
+        let event = ToolCallEvent::new(
+            auth.tenant_id.clone(),
+            tool_name.to_string(),
+            action.to_string(),
+        )
+        .with_user(auth.user_id.clone(), auth.user_email.clone())
+        .with_consumer(&auth.consumer_id)
+        .with_timing(latency_ms, timing.t_gateway_ms, timing.t_backend_ms)
+        .with_status(EventStatus::Error);
+
+        let snapshot = ErrorSnapshot::from_event(
+            event,
+            "ToolExecutionError".to_string(),
+            error_message.to_string(),
+            response_status,
+        )
+        .with_request("/mcp/tools/call".to_string(), "POST".to_string())
+        .with_gateway_state(GatewaySnapshot {
+            active_sessions: state.session_manager.count() as u64,
+            uptime_secs: state.start_time.elapsed().as_secs(),
+            rate_limit_buckets: 0,
+            memory_rss_bytes: None,
+        });
+
+        producer.send_error_snapshot(snapshot);
+    }
+}
+
+// === Helpers ===
+
+fn record_tool_denial(
+    auth: &AuthContext,
+    tool: &str,
+    request_id: &str,
+    status: StatusCode,
+    category: &str,
+    reason: &str,
+) {
+    warn!(
+        tool,
+        request_id,
+        status = status.as_u16(),
+        category,
+        reason,
+        "Tool call rejected"
+    );
+    warn!(
+        audit = true,
+        action = "tool_call",
+        outcome = "failure",
+        tenant_id = %auth.tenant_id,
+        tool,
+        request_id,
+        status = status.as_u16(),
+        category,
+        reason,
+        "Request denied"
+    );
+}
+
+fn record_mcp_guardrail_metric_event(deployment_mode: &str, event: GuardrailMetricEvent) {
+    metrics::record_guardrail_evaluation(deployment_mode, MCP_GUARDRAIL_SURFACE, event.guardrail);
+    metrics::record_guardrail_decision(
+        deployment_mode,
+        MCP_GUARDRAIL_SURFACE,
+        event.guardrail,
+        event.decision.as_str(),
+    );
+}
+
+fn record_mcp_guardrail_metric_events(deployment_mode: &str, events: &[GuardrailMetricEvent]) {
+    for event in events {
+        record_mcp_guardrail_metric_event(deployment_mode, *event);
+    }
+}
+
+/// Refresh tools for a tenant via CP discovery (CAB-1317 Phase 2).
+///
+/// Delegates to `stoa_tools::refresh_tools_for_tenant` which discovers
+/// tools from the Control Plane and registers any new ones.
+async fn refresh_tenant_tools(
+    registry: &Arc<ToolRegistry>,
+    cp: &Arc<ToolProxyClient>,
+    cb: Arc<CircuitBreaker>,
+    tenant_id: &str,
+) -> Result<usize, String> {
+    crate::mcp::tools::stoa_tools::refresh_tools_for_tenant(registry, cp, cb, tenant_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn federation_catalog_requires_an_allowlist_entry() {
+        let access = CatalogFederationAccess::SubAccount(Some(HashSet::from(["allowed".into()])));
+        assert!(access.allows("allowed"));
+        assert!(!access.allows("unlisted"));
+
+        // The current cache returns an empty set on fetch errors. An absent
+        // decision must also deny if the cache ever returns one.
+        assert!(!CatalogFederationAccess::SubAccount(None).allows("allowed"));
+    }
+
+    fn verified_tenant(tenant: Option<&str>) -> Result<String, StatusCode> {
+        crate::telemetry::validated_tenant(tenant).ok_or(StatusCode::FORBIDDEN)
+    }
+
+    // === expand_role_scopes ===
+
+    #[test]
+    fn test_expand_cpi_admin_does_not_mint_admin_scope() {
+        let roles = vec!["cpi-admin".to_string()];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        assert_eq!(scopes.len(), 5);
+        assert!(!scopes.contains(&"stoa:admin".to_string()));
+        assert!(scopes.contains(&"stoa:read".to_string()));
+        assert!(scopes.contains(&"stoa:write".to_string()));
+        assert!(scopes.contains(&"stoa:execute".to_string()));
+        assert!(scopes.contains(&"stoa:deploy".to_string()));
+        assert!(scopes.contains(&"stoa:audit".to_string()));
+    }
+
+    #[test]
+    fn test_expand_cpi_admin_underscore_variant() {
+        let roles = vec!["cpi_admin".to_string()];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        assert!(scopes.is_empty());
+    }
+
+    #[test]
+    fn test_expand_admin_role() {
+        let roles = vec!["admin".to_string()];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        assert!(scopes.is_empty());
+    }
+
+    #[test]
+    fn test_expand_tenant_admin() {
+        let roles = vec!["tenant-admin".to_string()];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        assert_eq!(scopes.len(), 3);
+        assert!(scopes.contains(&"stoa:read".to_string()));
+        assert!(scopes.contains(&"stoa:write".to_string()));
+        assert!(scopes.contains(&"stoa:execute".to_string()));
+    }
+
+    #[test]
+    fn test_expand_tenant_admin_underscore() {
+        let roles = vec!["tenant_admin".to_string()];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        assert_eq!(scopes.len(), 3);
+    }
+
+    #[test]
+    fn test_expand_devops() {
+        let roles = vec!["devops".to_string()];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        assert_eq!(scopes.len(), 3);
+        assert!(scopes.contains(&"stoa:read".to_string()));
+        assert!(scopes.contains(&"stoa:write".to_string()));
+        assert!(scopes.contains(&"stoa:deploy".to_string()));
+    }
+
+    #[test]
+    fn test_expand_dev_ops_hyphen() {
+        let roles = vec!["dev-ops".to_string()];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        assert_eq!(scopes.len(), 3);
+        assert!(scopes.contains(&"stoa:deploy".to_string()));
+    }
+
+    #[test]
+    fn test_expand_viewer() {
+        let roles = vec!["viewer".to_string()];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        assert_eq!(scopes.len(), 1);
+        assert!(scopes.contains(&"stoa:read".to_string()));
+    }
+
+    #[test]
+    fn test_expand_readonly_variants() {
+        for role in &["read-only", "readonly"] {
+            let roles = vec![role.to_string()];
+            let mut scopes = vec![];
+            expand_role_scopes(&roles, &mut scopes);
+            assert_eq!(scopes.len(), 1, "Failed for role: {}", role);
+            assert!(scopes.contains(&"stoa:read".to_string()));
+        }
+    }
+
+    #[test]
+    fn test_expand_unknown_role_adds_nothing() {
+        let roles = vec!["unknown-role".to_string()];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        assert!(scopes.is_empty());
+    }
+
+    #[test]
+    fn test_expand_no_duplicates() {
+        let roles = vec!["cpi-admin".to_string()];
+        let mut scopes = vec!["stoa:read".to_string(), "stoa:admin".to_string()];
+        expand_role_scopes(&roles, &mut scopes);
+        // Should still have 6 unique scopes, not 8
+        assert_eq!(scopes.len(), 6);
+    }
+
+    #[test]
+    fn test_expand_multiple_roles_combined() {
+        let roles = vec!["viewer".to_string(), "devops".to_string()];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        // viewer: read, devops: read+write+deploy → 3 unique
+        assert_eq!(scopes.len(), 3);
+        assert!(scopes.contains(&"stoa:read".to_string()));
+        assert!(scopes.contains(&"stoa:write".to_string()));
+        assert!(scopes.contains(&"stoa:deploy".to_string()));
+    }
+
+    #[test]
+    fn test_expand_empty_roles() {
+        let roles: Vec<String> = vec![];
+        let mut scopes = vec![];
+        expand_role_scopes(&roles, &mut scopes);
+        assert!(scopes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_unverified_tenant_header_does_not_assign_tenant() {
+        let state = AppState::new(crate::config::Config::default());
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Tenant-ID", "acme".parse().unwrap());
+        assert!(extract_auth_context(&state, &headers).await.is_err());
+    }
+
+    #[test]
+    fn tenant_requires_verified_claim() {
+        assert_eq!(verified_tenant(None), Err(StatusCode::FORBIDDEN));
+        assert_eq!(verified_tenant(Some("")), Err(StatusCode::FORBIDDEN));
+        assert_eq!(
+            verified_tenant(Some("platform")),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(verified_tenant(Some("a\"}")), Err(StatusCode::FORBIDDEN));
+        assert_eq!(
+            verified_tenant(Some("tenant-a")),
+            Ok("tenant-a".to_string())
+        );
+    }
+
+    // === extract_optimization_level ===
+
+    #[test]
+    fn test_optimization_level_none_when_missing() {
+        let headers = HeaderMap::new();
+        assert_eq!(
+            extract_optimization_level(&headers),
+            OptimizationLevel::None
+        );
+    }
+
+    #[test]
+    fn test_optimization_level_moderate() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Token-Optimization", HeaderValue::from_static("moderate"));
+        assert_eq!(
+            extract_optimization_level(&headers),
+            OptimizationLevel::Moderate
+        );
+    }
+
+    #[test]
+    fn test_optimization_level_aggressive() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-Token-Optimization",
+            HeaderValue::from_static("aggressive"),
+        );
+        assert_eq!(
+            extract_optimization_level(&headers),
+            OptimizationLevel::Aggressive
+        );
+    }
+
+    #[test]
+    fn test_optimization_level_unknown_defaults_to_none() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Token-Optimization", HeaderValue::from_static("turbo"));
+        assert_eq!(
+            extract_optimization_level(&headers),
+            OptimizationLevel::None
+        );
+    }
+
+    #[test]
+    fn regression_generic_admin_alias_does_not_grant_platform_scopes() {
+        for role in ["admin", "cpi_admin", "tenant-other"] {
+            let mut scopes = vec![];
+            expand_role_scopes(&[role.into()], &mut scopes);
+            assert!(!scopes.iter().any(|scope| scope == "stoa:admin"));
+        }
+        let mut scopes = vec![];
+        expand_role_scopes(&["cpi-admin".into()], &mut scopes);
+        assert!(!scopes.iter().any(|scope| scope == "stoa:admin"));
+    }
+}

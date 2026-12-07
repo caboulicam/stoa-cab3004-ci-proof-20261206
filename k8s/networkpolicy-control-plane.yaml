@@ -1,0 +1,350 @@
+# CAB-945 + CAB-1293: Network Policies for STOA Platform isolation
+# Apply with: kubectl apply -f k8s/networkpolicy-control-plane.yaml
+#
+# Restricts traffic to/from the control plane, gateway, portal, and console pods.
+# CIDR 10.0.0.0/8 covers OVH MKS (10.2.x) pod network.
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stoa-control-plane-isolation
+  namespace: stoa-system
+  labels:
+    app.kubernetes.io/part-of: stoa-platform
+    security.stoa.dev/policy: cab-945
+spec:
+  podSelector:
+    matchLabels:
+      app: stoa-control-plane-api
+  policyTypes:
+    - Ingress
+    - Egress
+
+  ingress:
+    # Allow from STOA Gateway (Rust)
+    - from:
+        - podSelector:
+            matchLabels:
+              app: stoa-gateway
+      ports:
+        - protocol: TCP
+          port: 8000
+
+    # Allow from Portal
+    - from:
+        - podSelector:
+            matchLabels:
+              app: stoa-portal
+      ports:
+        - protocol: TCP
+          port: 8000
+
+    # Allow from Console UI (nginx proxies to API)
+    - from:
+        - podSelector:
+            matchLabels:
+              app: control-plane-ui
+      ports:
+        - protocol: TCP
+          port: 8000
+
+    # Allow from Ingress controller
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8000
+
+    # Health checks from cluster network
+    # Covers OVH MKS (10.2.x) pod network
+    - from:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 8000
+
+  egress:
+    # Allow to PostgreSQL
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: postgresql
+      ports:
+        - protocol: TCP
+          port: 5432
+
+    # Allow to Redis
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+
+    # Allow to Keycloak
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: keycloak
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: keycloak
+        - podSelector:
+            matchLabels:
+              app: keycloak
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 8080
+
+    # Allow to Vault
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: vault
+      ports:
+        - protocol: TCP
+          port: 8200
+
+    # Allow DNS (required for service discovery)
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+    # Allow HTTPS to external services (Keycloak, etc.)
+    # Port 20184: OVH Managed PostgreSQL (postgresql-*.database.cloud.ovh.net)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 20184
+---
+# Network Policy for STOA Gateway (Rust)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stoa-gateway-isolation
+  namespace: stoa-system
+  labels:
+    app.kubernetes.io/part-of: stoa-platform
+    security.stoa.dev/policy: cab-945
+spec:
+  podSelector:
+    matchLabels:
+      app: stoa-gateway
+  policyTypes:
+    - Ingress
+    - Egress
+
+  ingress:
+    # Allow from Ingress controller
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+
+    # Health checks from cluster network
+    # Covers OVH MKS (10.2.x) pod network
+    - from:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 8080
+
+  egress:
+    # Allow to Control Plane API
+    - to:
+        - podSelector:
+            matchLabels:
+              app: stoa-control-plane-api
+      ports:
+        - protocol: TCP
+          port: 8000
+
+    # Allow to Keycloak (for token validation)
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: keycloak
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: keycloak
+        - podSelector:
+            matchLabels:
+              app: keycloak
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 8080
+
+    # Allow to Kafka/Redpanda (for metering)
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: redpanda
+      ports:
+        - protocol: TCP
+          port: 9092
+
+    # Allow DNS
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+    # Allow HTTPS to external services
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
+# Network Policy for Portal
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stoa-portal-isolation
+  namespace: stoa-system
+  labels:
+    app.kubernetes.io/part-of: stoa-platform
+    security.stoa.dev/policy: cab-945
+spec:
+  podSelector:
+    matchLabels:
+      app: stoa-portal
+  policyTypes:
+    - Ingress
+    - Egress
+
+  ingress:
+    # Allow from Ingress controller
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+
+    # Health checks from cluster network
+    # Covers OVH MKS (10.2.x) pod network
+    - from:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 8080
+
+  egress:
+    # Allow to Control Plane API (nginx proxy_pass for /api/)
+    - to:
+        - podSelector:
+            matchLabels:
+              app: stoa-control-plane-api
+      ports:
+        - protocol: TCP
+          port: 80
+    # Allow DNS for dynamic proxy_pass resolution
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Network Policy for Console UI (control-plane-ui)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stoa-control-plane-ui-isolation
+  namespace: stoa-system
+  labels:
+    app.kubernetes.io/part-of: stoa-platform
+    security.stoa.dev/policy: cab-1293
+spec:
+  podSelector:
+    matchLabels:
+      app: control-plane-ui
+  policyTypes:
+    - Ingress
+    - Egress
+
+  ingress:
+    # Allow from Ingress controller
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+
+    # Health checks from cluster network
+    # Covers OVH MKS (10.2.x) pod network
+    - from:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 8080
+
+  egress:
+    # Allow to Control Plane API (nginx proxy_pass)
+    - to:
+        - podSelector:
+            matchLabels:
+              app: stoa-control-plane-api
+      ports:
+        - protocol: TCP
+          port: 80
+
+    # Allow DNS
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

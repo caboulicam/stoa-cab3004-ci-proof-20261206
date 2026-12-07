@@ -1,0 +1,44 @@
+-- CAB-2997 candidate: idempotent, insert-only seed for the demo API database.
+-- Not run by demo-up.sh. Usage (psql variables, never string-built elsewhere):
+--   psql -X -v ON_ERROR_STOP=1 -v tenant=demo-tenant \
+--        -v server_id=5f0c2997-0000-4000-8000-000000002997 -f compose-seed.psql
+-- Invariants: no UPDATE, no DELETE, no admin grant, exactly one allow
+-- (native read-only stoa_tools). Existing rows are never modified; re-running
+-- is a no-op. Columns match the disposable proof's seed.psql, which ran
+-- against the pinned API 1.17.7 migrations.
+BEGIN;
+
+INSERT INTO tenants (id, name, status, settings, provisioning_status)
+SELECT :'tenant', 'CAB-2997 policy tenant', 'active', '{}', 'ready'
+WHERE NOT EXISTS (SELECT 1 FROM tenants WHERE id = :'tenant');
+
+INSERT INTO mcp_servers (
+    id, name, display_name, description, category, tenant_id, visibility,
+    requires_approval, status, created_at, updated_at
+)
+SELECT :'server_id', 'cab2997-native-tools', 'CAB-2997 native tools',
+       'Demo catalog for the signed tool policy', 'tenant', :'tenant',
+       '{"public":false}', false, 'active', now(), now()
+WHERE NOT EXISTS (SELECT 1 FROM mcp_servers WHERE id = :'server_id');
+
+INSERT INTO mcp_server_tools (
+    id, server_id, name, display_name, description, enabled, requires_approval,
+    created_at, updated_at
+)
+SELECT gen_random_uuid(), :'server_id', 'stoa_tools', 'Tool catalog',
+       'Read-only native gateway tool', true, false, now(), now()
+WHERE NOT EXISTS (
+    SELECT 1 FROM mcp_server_tools WHERE server_id = :'server_id' AND name = 'stoa_tools'
+);
+
+INSERT INTO tenant_tool_permissions (
+    id, tenant_id, mcp_server_id, tool_name, allowed, created_by, created_at, updated_at
+)
+SELECT gen_random_uuid(), :'tenant', :'server_id', 'stoa_tools', true,
+       'cab2997-demo-seed', now(), now()
+WHERE NOT EXISTS (
+    SELECT 1 FROM tenant_tool_permissions
+    WHERE tenant_id = :'tenant' AND mcp_server_id = :'server_id' AND tool_name = 'stoa_tools'
+);
+
+COMMIT;
