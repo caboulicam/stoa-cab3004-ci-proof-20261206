@@ -1,0 +1,92 @@
+name: Verify the durable publisher registry outputs
+
+on:
+  push:
+    branches: [proof/native-publisher-registry-validation]
+
+permissions:
+  contents: read
+  actions: read
+  packages: read
+  attestations: read
+
+jobs:
+  verify:
+    name: Pull and verify indexes on ${{ matrix.arch }}
+    if: github.repository == 'caboulicam/stoa-cab3004-ci-proof-20261206'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, kernel: x86_64, runner: ubuntu-24.04 }
+          - { arch: arm64, kernel: aarch64, runner: ubuntu-24.04-arm }
+    env:
+      PLATFORM: linux/${{ matrix.arch }}
+      ARCH: ${{ matrix.arch }}
+      KERNEL: ${{ matrix.kernel }}
+      PUBLISH_RUN: '47874945203'
+      SOURCE_SHA: 0733dc1fb4262a1d32862cab1093990c7b83401d
+      SOURCE_REF: refs/heads/ci/cab-3004-native-image-publisher
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ env.PUBLISH_RUN }}
+          pattern: published-*
+          path: published
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: 'v3.1.4'
+
+      - name: Verify native pulls, exact child manifests and attestations
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$KERNEL"
+          test "$(docker info --format '{{.OSType}}/{{.Architecture}}')" = "linux/$KERNEL"
+          mkdir evidence
+          files=(published/*/evidence/publication.json)
+          test "${#files[@]}" -eq 4
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/docker-publish.yml@$SOURCE_REF"
+          signatures=(--certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+          for publication in "${files[@]}"; do
+            ref=$(jq -er .ref "$publication")
+            test "$(jq -er .revision "$publication")" = "$SOURCE_SHA"
+            directory=${publication%/evidence/publication.json}
+            image_id=$(jq -er .image_id "$directory/receipts/$ARCH.json")
+            digest=${ref##*@}
+            children=$(jq -c .children "$publication")
+            docker buildx imagetools inspect --raw "$ref" |
+              jq -e --argjson children "$children" '.manifests | length == 2 and
+                (map(select(.platform.os == "linux") | {key: .platform.architecture, value: .digest}) | from_entries) == $children'
+            docker pull --platform "$PLATFORM" "$ref"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$ref")" = "$PLATFORM $image_id"
+            while IFS= read -r tag; do
+              test "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")" = "$digest"
+            done < <(jq -er '.tags[]' "$publication")
+            jq -e '.externalDocumentRefs | map(.externalDocumentId) | sort == ["DocumentRef-amd64", "DocumentRef-arm64"]' \
+              "$directory/evidence/index.spdx.json"
+            cosign verify "${signatures[@]}" "$ref" >/dev/null
+            cosign verify-attestation --type spdxjson "${signatures[@]}" "$ref" >/dev/null
+            gh attestation verify "oci://$ref" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/docker-publish.yml" \
+              --source-digest "$SOURCE_SHA" --source-ref "$SOURCE_REF"
+            printf '%s %s %s\n' "$PLATFORM" "$ref" "$image_id" | tee -a evidence/registry-verification.txt
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: publisher-registry-${{ matrix.arch }}
+          path: evidence/
+          if-no-files-found: warn
