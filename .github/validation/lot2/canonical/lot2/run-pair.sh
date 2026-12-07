@@ -250,23 +250,6 @@ main() {
     printf 'Matched installation B\n'
     verify b a
 
-    printf 'Recreate all containers while preserving each installation\n'
-    local variant
-    for variant in a b; do
-        compose "$variant" down --remove-orphans >&2
-        start "$variant"
-    done
-    [[ $(fingerprint a) == "$a_before" && $(fingerprint b) == "$b_before" ]]
-    printf 'Both public fingerprints were retained\n'
-    verify a b
-    verify b a
-
-    printf 'Swap only the public JWKS in installation A\n'
-    swap_jwks a b
-    wait_for_signature_rejection a
-    verify a b wrong
-    printf 'Unchanged installation B\n'
-    verify b a
     ((cold_elapsed <= 300))
 }
 

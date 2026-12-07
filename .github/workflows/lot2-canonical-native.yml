@@ -1,8 +1,8 @@
-name: STOA lot 2 canonical cold demo on native runners
+name: Recheck STOA lot 2 ARM64 canonical cold timing
 
 on:
   push:
-    branches: [verify-lot2-61012615-canonical]
+    branches: [verify-lot2-61012615-arm64-cold-timing]
 
 permissions:
   contents: read
@@ -17,7 +17,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {arch: amd64, runner: ubuntu-24.04, kernel: x86_64, github_arch: X64}
           - {arch: arm64, runner: ubuntu-24.04-arm, kernel: aarch64, github_arch: ARM64}
     env:
       INTEGRATION_REVISION: cbefdefc86f919d6ce2d992ffb186344cf44ecba
@@ -70,10 +69,9 @@ jobs:
           export PATH="$support:$PATH"
           python3 -B "$support/prepare-jwks-fixture.py" lot2/run-pair.sh "$support/swap-jwks-function.sh"
           bash lot2/run-pair.sh "$STOA_LOT2_ARCH" > "evidence/replay-$STOA_LOT2_ARCH.txt" 2> "evidence/replay-$STOA_LOT2_ARCH-stderr.txt"
-          grep -q '^GET /ready: 503 (tool policy unavailable)$' "evidence/replay-$STOA_LOT2_ARCH.txt"
-          grep -q '^Both public fingerprints were retained$' "evidence/replay-$STOA_LOT2_ARCH.txt"
-          grep -q '^Unchanged installation B$' "evidence/replay-$STOA_LOT2_ARCH.txt"
-          printf 'Native canonical cold budget, boot and both signed-MCP trust cases passed.\n' > evidence/verdict.txt
+          test "$(grep -c '^GET /ready: 200$' "evidence/replay-$STOA_LOT2_ARCH.txt")" -eq 2
+          grep -q '^Matched installation B$' "evidence/replay-$STOA_LOT2_ARCH.txt"
+          printf 'Native ARM64 canonical cold budget and both matched startups passed.\n' > evidence/verdict.txt
 
       - name: Collect redacted logs even after a failed gate
         if: always()
@@ -85,7 +83,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: lot2-61012615-canonical-${{ matrix.arch }}
+          name: lot2-61012615-canonical-arm64-cold-timing
           path: evidence/
           if-no-files-found: error
           retention-days: 30

@@ -45,6 +45,7 @@ def platform_ref(ref, arch):
 
 
 def preload(ref, arch, require_cold):
+    began = time.monotonic()
     platform = f"linux/{arch}"
     inspect = ("docker", "--context", DOCKER_CONTEXT, "image", "inspect", "--platform", platform,
                "--format", "{{.Os}}/{{.Architecture}} {{.Id}}", ref)
@@ -59,7 +60,8 @@ def preload(ref, arch, require_cold):
     if not observed.stdout.startswith(f"{platform} sha256:"):
         raise ValueError(f"The loaded image for {ref} is not {platform}")
     print(f"{ref} {observed.stdout.strip()}", file=sys.stderr)
-    return {"reference": ref, "pulled": not was_cached, "identity": observed.stdout.strip()}
+    return {"reference": ref, "pulled": not was_cached, "identity": observed.stdout.strip(),
+            "elapsed_seconds": round(time.monotonic() - began, 3)}
 
 
 def main():
@@ -98,11 +100,14 @@ def main():
         services[service] = {"platform": f"linux/{args.arch}", "pull_policy": "never"}
         if ref != config["image"]:
             services[service]["image"] = ref
+    large_images = ("opensearch", "data-prepper", "keycloak", "redpanda")
+    ordered = sorted(references, key=lambda ref: (not any(name in ref for name in large_images), ref))
+    parallel_downloads = 8
     began = time.monotonic()
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        results = list(executor.map(lambda ref: preload(ref, args.arch, ref in canonical.values()), sorted(references)))
+    with ThreadPoolExecutor(max_workers=parallel_downloads) as executor:
+        results = list(executor.map(lambda ref: preload(ref, args.arch, ref in canonical.values()), ordered))
     Path(os.environ["STOA_LOT2_PULL_RECEIPT"]).write_text(json.dumps({
-        "cold_pull_seconds": round(time.monotonic()-began, 3), "images": results,
+        "cold_pull_seconds": round(time.monotonic()-began, 3), "parallel_downloads": parallel_downloads, "images": results,
     }, indent=2) + "\n")
     services["promtail"]["volumes"] = ["./replay-promtail.yml:/etc/promtail/config.yml:ro",
                                         "./replay-logs:/demo-logs:ro"]
