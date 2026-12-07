@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+real=${STOA_LOT2_NATIVE_DOCKER:?}
+if [[ ${1:-} == --context && ${3:-} == image && ${4:-} == inspect && ${5:-} == --platform ]]; then
+    context=$2
+    platform=$6
+    ref=${!#}
+    actual=$("$real" --context "$context" image inspect --format '{{.Os}}/{{.Architecture}}' "$ref")
+    [[ $actual == "$platform" ]] || { printf 'Expected %s, inspected %s for %s\n' "$platform" "$actual" "$ref" >&2; exit 1; }
+    shift 6
+    exec "$real" --context "$context" image inspect "$@"
+fi
+exec "$real" "$@"

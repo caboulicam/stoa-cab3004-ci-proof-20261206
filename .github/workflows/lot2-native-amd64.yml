@@ -37,6 +37,7 @@ jobs:
             docker version --format '{{.Server.Version}}'
             docker compose version
             docker image load --help | grep -- --platform
+            docker image inspect --help > evidence/docker-image-inspect.txt
             nproc
             free -h
             df -h / "$RUNNER_TEMP"
@@ -66,7 +67,7 @@ jobs:
         with:
           persist-credentials: false
           path: proof-config
-          sparse-checkout: .github/validation/lot2/mirrors-amd64.json
+          sparse-checkout: .github/validation/lot2
           sparse-checkout-cone-mode: false
 
       - name: Materialize the exact candidate source and archive layout
@@ -112,6 +113,9 @@ jobs:
           mapping.write_text(json.dumps({key:mirrors.get(ref,ref) for key,ref in known.items()},indent=2)+'\n')
           PYMAP
           cp lot2/platform-amd64.json evidence/third-party-platform-map.json
+          STOA_LOT2_NATIVE_DOCKER=$(command -v docker)
+          export STOA_LOT2_NATIVE_DOCKER
+          export PATH="$PWD/proof-config/.github/validation/lot2:$PATH"
           bash lot2/run-pair.sh amd64 > evidence/replay-amd64.txt 2> evidence/replay-amd64-stderr.txt
           grep -q '^engine=.*target=linux/amd64 execution=native$' evidence/replay-amd64.txt
           grep -q '^Both public fingerprints were retained$' evidence/replay-amd64.txt
