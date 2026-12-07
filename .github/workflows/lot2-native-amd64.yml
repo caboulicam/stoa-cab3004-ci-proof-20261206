@@ -107,7 +107,7 @@ jobs:
           known=json.loads(mapping.read_bytes())
           mirrors=json.loads(pathlib.Path('proof-config/.github/validation/lot2/mirrors-amd64.json').read_bytes())
           for original, replacement in mirrors.items():
-              assert replacement.startswith('mirror.gcr.io/')
+              assert replacement.startswith(('mirror.gcr.io/','public.ecr.aws/opensearchproject/'))
               assert original.rsplit('@',1)[1] == replacement.rsplit('@',1)[1]
           assert set(mirrors) <= set(known.values())
           mapping.write_text(json.dumps({key:mirrors.get(ref,ref) for key,ref in known.items()},indent=2)+'\n')
