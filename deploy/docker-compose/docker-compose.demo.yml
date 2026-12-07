@@ -12,19 +12,19 @@ services:
 
   db-migrate:
     build: !reset null
-    image: ghcr.io/stoa-platform/control-plane-api:1.17.7@sha256:6b0d5c881836775464cc2dda701b133f6352a64cee9a7fb4e9b982963c6dd2d1
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-api@sha256:61b3e0440fa73089caa07b7d5917c37a21a9fddfe0e65f2df7b7e52cc55a9c28
     container_name: !reset null
   control-plane-api:
     build: !reset null
-    image: ghcr.io/stoa-platform/control-plane-api:1.17.7@sha256:6b0d5c881836775464cc2dda701b133f6352a64cee9a7fb4e9b982963c6dd2d1
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-api@sha256:61b3e0440fa73089caa07b7d5917c37a21a9fddfe0e65f2df7b7e52cc55a9c28
     container_name: !reset null
   control-plane-ui:
     build: !reset null
-    image: ghcr.io/stoa-platform/control-plane-ui:1.13.8@sha256:0a87959d275a95203c0641e35cd3ea9b8c229c68585e894313b8375e1142c794
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-ui@sha256:1b29a75b395418bdef8e94ccbe1a2e95f764e743573df994817895c0cb661871
     container_name: !reset null
   portal:
     build: !reset null
-    image: ghcr.io/stoa-platform/portal:1.6.4@sha256:bdb7bbd1edabdb23e9f42610b701221bc99a762119d256c6ba6a3152723b355b
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/portal@sha256:56fe573414216f5cd5a00805d5dd56c7535c0fb5a85713dec858680966cf3ff6
     container_name: !reset null
     # Keep nginx's upstream name without imposing a global container name.
     networks:
@@ -45,13 +45,13 @@ services:
       # Compose must wait for one-shot topic creation to finish, not stay running.
       redpanda-init:
         condition: service_completed_successfully
-    image: ghcr.io/stoa-platform/stoa-gateway:0.9.53@sha256:17e5e40b8e9a40dbfc5634e7d6beb2c5cc2b45fb9f83944a41e6a50a62597719
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/stoa-gateway@sha256:9586de18ff67c23864b1fc79f12be35d36d3e1931e058fc13837392fdd4a744f
     container_name: !reset null
     healthcheck:
       test: ["CMD", "/app/stoa-gateway", "healthcheck"]
   stoa-gateway-link:
     build: !reset null
-    image: ghcr.io/stoa-platform/stoa-gateway:0.9.53@sha256:17e5e40b8e9a40dbfc5634e7d6beb2c5cc2b45fb9f83944a41e6a50a62597719
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/stoa-gateway@sha256:9586de18ff67c23864b1fc79f12be35d36d3e1931e058fc13837392fdd4a744f
     container_name: !reset null
     healthcheck:
       test: ["CMD", "/app/stoa-gateway", "healthcheck"]
@@ -63,7 +63,7 @@ services:
         condition: service_started
   stoa-gateway-connect:
     build: !reset null
-    image: ghcr.io/stoa-platform/stoa-gateway:0.9.53@sha256:17e5e40b8e9a40dbfc5634e7d6beb2c5cc2b45fb9f83944a41e6a50a62597719
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/stoa-gateway@sha256:9586de18ff67c23864b1fc79f12be35d36d3e1931e058fc13837392fdd4a744f
     container_name: !reset null
     healthcheck:
       test: ["CMD", "/app/stoa-gateway", "healthcheck"]
@@ -94,6 +94,7 @@ services:
   prometheus: {container_name: !reset null}
   data-prepper:
     container_name: !reset null
+    image: opensearchproject/data-prepper:2.14.0@sha256:d9f44eec35ae19d967eaa0baf7dd21b7e29afa573ea302aaf818fcb2b9a0424e
     depends_on:
       opensearch-init:
         condition: service_completed_successfully
@@ -128,5 +129,5 @@ services:
   federation-gateway: {container_name: !reset null}
   stoa-seeder:
     build: !reset null
-    image: ghcr.io/stoa-platform/control-plane-api:1.17.7@sha256:6b0d5c881836775464cc2dda701b133f6352a64cee9a7fb4e9b982963c6dd2d1
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-api@sha256:61b3e0440fa73089caa07b7d5917c37a21a9fddfe0e65f2df7b7e52cc55a9c28
     container_name: !reset null

@@ -1,17 +1,17 @@
-name: Native AMD64 Compose proof
+name: Native ARM64 Compose proof
 on:
   push:
-    branches: [verify-amd64-demo-full]
+    branches: [verify-arm64-demo-full]
 permissions:
   contents: read
 jobs:
   native-proof:
     if: github.repository == 'caboulicam/stoa-cab3004-ci-proof-20261206'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Run the documented demo command on native AMD64
-        run: bash .github/workflows/amd64-demo-proof.sh
+      - name: Run the documented demo command on native ARM64
+        run: bash .github/workflows/arm64-demo-proof.sh

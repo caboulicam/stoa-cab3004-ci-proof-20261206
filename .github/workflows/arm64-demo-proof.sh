@@ -3,8 +3,8 @@ set -euo pipefail
 umask 077
 root=$PWD
 out=$(mktemp -d)
-export COMPOSE_PROJECT_NAME=stoa-amd64-demo-${GITHUB_RUN_ID:?}
-export DOCKER_DEFAULT_PLATFORM=linux/amd64
+export COMPOSE_PROJECT_NAME=stoa-arm64-demo-${GITHUB_RUN_ID:?}
+export DOCKER_DEFAULT_PLATFORM=linux/arm64
 unset COMPOSE_FILE COMPOSE_PROFILES
 cd "$root/deploy/docker-compose"
 c=(docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile demo)
@@ -13,8 +13,8 @@ cleanup() {
   rm -rf "$out"
 }
 trap cleanup EXIT
-test "$(uname -m)" = x86_64
-test "$(docker info --format '{{.OSType}}/{{.Architecture}}')" = linux/x86_64
+test "$(uname -m)" = aarch64
+test "$(docker info --format '{{.OSType}}/{{.Architecture}}')" = linux/aarch64
 echo "Native runner: $(uname -m), Compose $(docker compose version --short), vm.max_map_count=$(sysctl -n vm.max_map_count)"
 test -f init/01-init-db.sql && test ! -e .env && test ! -e config/opensearch/certs
 cd "$root"
