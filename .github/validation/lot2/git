@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+real=${STOA_LOT2_NATIVE_GIT:?}
+# Only the tracked files fetched into the replay clones require container access.
+# Runtime credentials are generated after this process exits, under the parent umask.
+if [[ ${1:-} == clone && " $* " == *' --shared '* ]]; then
+    umask 022
+    "$real" "$@"
+    checkout=${!#}
+    if [[ -n ${STOA_LOT2_DIAGNOSTICS:-} ]]; then
+        stat -c '%a %n' "$checkout/deploy/docker-compose/config/prometheus/prometheus.yml" \
+            >> "$STOA_LOT2_DIAGNOSTICS/compose-config-modes.txt" || true
+    fi
+    exit
+fi
+exec "$real" "$@"

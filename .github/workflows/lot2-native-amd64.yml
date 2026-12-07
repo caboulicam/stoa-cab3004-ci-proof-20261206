@@ -114,7 +114,9 @@ jobs:
           PYMAP
           cp lot2/platform-amd64.json evidence/third-party-platform-map.json
           STOA_LOT2_NATIVE_DOCKER=$(command -v docker)
-          export STOA_LOT2_NATIVE_DOCKER
+          STOA_LOT2_NATIVE_GIT=$(command -v git)
+          export STOA_LOT2_NATIVE_DOCKER STOA_LOT2_NATIVE_GIT
+          export STOA_LOT2_DIAGNOSTICS="$PWD/evidence"
           export PATH="$PWD/proof-config/.github/validation/lot2:$PATH"
           bash lot2/run-pair.sh amd64 > evidence/replay-amd64.txt 2> evidence/replay-amd64-stderr.txt
           grep -q '^engine=.*target=linux/amd64 execution=native$' evidence/replay-amd64.txt
