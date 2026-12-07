@@ -62,14 +62,14 @@ render_config() {
 }
 
 namespace=ghcr.io/stoa-platform
-gateway_image=stoa-gateway:0.9.53@sha256:17e5e40b8e9a40dbfc5634e7d6beb2c5cc2b45fb9f83944a41e6a50a62597719
+gateway_image=stoa-gateway:candidate-61012615a75b59eb18884b393077ebea5b357398@sha256:cf97f6c58101803353c73a86881beeec60442bf026fe1317b64c6c09e5bad371
 render_config demo | jq -e --arg namespace "$namespace" --arg gateway_image "$gateway_image" '
   .services
   | {
-      "db-migrate": "control-plane-api:1.17.7@sha256:6b0d5c881836775464cc2dda701b133f6352a64cee9a7fb4e9b982963c6dd2d1",
-      "control-plane-api": "control-plane-api:1.17.7@sha256:6b0d5c881836775464cc2dda701b133f6352a64cee9a7fb4e9b982963c6dd2d1",
-      "control-plane-ui": "control-plane-ui:1.13.8@sha256:0a87959d275a95203c0641e35cd3ea9b8c229c68585e894313b8375e1142c794",
-      "portal": "portal:1.6.4@sha256:bdb7bbd1edabdb23e9f42610b701221bc99a762119d256c6ba6a3152723b355b",
+      "db-migrate": "control-plane-api:candidate-61012615a75b59eb18884b393077ebea5b357398@sha256:e2bc2e0e9e8e09e9271addd1f0eae60da15663cdddefd3e75daded65b8b07207",
+      "control-plane-api": "control-plane-api:candidate-61012615a75b59eb18884b393077ebea5b357398@sha256:e2bc2e0e9e8e09e9271addd1f0eae60da15663cdddefd3e75daded65b8b07207",
+      "control-plane-ui": "control-plane-ui:candidate-61012615a75b59eb18884b393077ebea5b357398@sha256:bde502ba448b51941137c446df311023359fba7597843251a2ee12c933e822e7",
+      "portal": "portal:candidate-61012615a75b59eb18884b393077ebea5b357398@sha256:4900deb20db7d2a2de8cc9db5844918ffe5e978fc215c28bab8b41d0b4e94ca0",
       "stoa-gateway": $gateway_image,
       "stoa-gateway-link": $gateway_image,
       "stoa-gateway-connect": $gateway_image
@@ -115,7 +115,7 @@ render_config '*' | jq -e '
 ' >/dev/null
 
 # Signed tool policy wiring: one private key per runtime, no bypass.
-api_image=$namespace/control-plane-api:1.17.7@sha256:6b0d5c881836775464cc2dda701b133f6352a64cee9a7fb4e9b982963c6dd2d1
+api_image=$namespace/control-plane-api:candidate-61012615a75b59eb18884b393077ebea5b357398@sha256:e2bc2e0e9e8e09e9271addd1f0eae60da15663cdddefd3e75daded65b8b07207
 server_id=6e2f8c1a-4d3b-4f7e-9a15-0c8b7d6e5f42
 render_config demo | jq -e --arg api_image "$api_image" --arg server_id "$server_id" '
   def mounts($service): [$service.volumes[]? | {type, source, target, read_only: (.read_only // false)}];
