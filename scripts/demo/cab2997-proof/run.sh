@@ -118,7 +118,7 @@ cat >> "$work/compose.env" <<EOF
 CAB2997_WORK_DIR=$work
 CAB2997_SERVER_ID=$server_id
 CAB2997_SIGNING_KID=$signer_kid
-STOA_GATEWAY_POLICY_IMAGE=$image_id
+STOA_GATEWAY_POLICY_IMAGE=$image_ref
 PORT_KEYCLOAK=$kc_port
 PORT_API=$api_port
 PORT_GATEWAY=$gw_port
@@ -134,11 +134,39 @@ stage='Compose configuration'
 proxy_service=cab2997-loopback
 compose config --quiet "$proxy_service" >/dev/null 2>&1
 stage='Compose startup'
+# Inspect the actual selected Compose image references on the same socket before startup.
+# The later container inspection still requires the exact original Gateway image ID.
+refs=$(compose config --images "$proxy_service" 2>/dev/null)
+[[ -n $refs ]] || fail 'The selected Compose model did not list images.'
+while IFS= read -r ref; do
+    [[ $ref =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$ ]] || fail 'Unexpected image reference in the selected Compose model.'
+    if ! img_arch=$(engine image inspect --format '{{.Os}}/{{.Architecture}}' -- "$ref" 2>/dev/null); then
+        printf 'Missing preloaded reference: %s\n' "$ref" >&2
+        fail 'A selected Compose image is not preloaded.'
+    fi
+    [[ $img_arch == linux/amd64 ]] || fail 'A selected Compose image is not native AMD64.'
+done <<< "$refs"
 printf 'Starting the disposable Compose subset.\n'
 started=true
 if ! compose up -d --wait --wait-timeout 300 --pull never --no-build \
-    "$proxy_service" >/dev/null 2>&1; then
-    fail 'Check the preloaded images and the init and health dependencies.'
+    "$proxy_service" >"$work/startup.log" 2>&1; then
+    compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}} {{.Health}}' >&2 || true
+    if grep -Eiq 'no such image|not found.*image|image.*not found' "$work/startup.log"; then
+        diagnostic='image unavailable to Docker Compose'
+    elif grep -Eiq 'invalid reference|invalid platform|no matching manifest' "$work/startup.log"; then
+        diagnostic='invalid image reference or platform'
+    elif grep -Eiq 'failed to bind port|address already in use|failed to set up container networking|failed to create network|iptables' "$work/startup.log"; then
+        diagnostic='Docker network or port allocation failed'
+    elif grep -Eiq 'invalid mount|invalid volume|mount.*(denied|does not exist)|bind source path' "$work/startup.log"; then
+        diagnostic='invalid mount'
+    elif grep -Eiq 'permission denied|access denied' "$work/startup.log"; then
+        diagnostic='permission denied by Docker'
+    elif grep -Eiq 'unhealthy|dependency failed to start' "$work/startup.log"; then
+        diagnostic='a dependency was unhealthy or did not complete'
+    else
+        diagnostic='unclassified Compose error'
+    fi
+    fail "$diagnostic; raw output is intentionally not printed."
 fi
 
 container_id() {
