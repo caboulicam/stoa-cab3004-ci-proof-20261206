@@ -1,0 +1,194 @@
+{
+  "candidate": "61012615a75b59eb18884b393077ebea5b357398",
+  "stage": "local OCI artifacts; canonical publication pending",
+  "components": [
+    {
+      "service": "control-plane-api",
+      "archive": "control-plane-api.oci.tar",
+      "archive_sha256": "b72c5299c514eeda6e97a77f42b5c01da5b6b8600a70125441ff3c99b7876e7a",
+      "canonical_repository": "ghcr.io/stoa-platform/control-plane-api",
+      "build_source": "3e4662052f54be15c5493dfafefc43aaa69b8838",
+      "version": "1.19.1",
+      "proposed_local_oci_index": "sha256:e2bc2e0e9e8e09e9271addd1f0eae60da15663cdddefd3e75daded65b8b07207",
+      "children": {
+        "arm64": {
+          "platform": {
+            "architecture": "arm64",
+            "os": "linux"
+          },
+          "manifest": "sha256:4198faeff88f237c9f2f938e2713cae3116fab631006a47876df7753f25cca37",
+          "image_id": "sha256:0ab3d21afe19fcb62c156018e3051ec0f1e8ead3cbbc9e08e142692ffa130001",
+          "revision_label": "3e4662052f54be15c5493dfafefc43aaa69b8838",
+          "version": "1.19.1"
+        },
+        "amd64": {
+          "platform": {
+            "architecture": "amd64",
+            "os": "linux"
+          },
+          "manifest": "sha256:ffdf81b4de99261dea5fa86dbbfedbab8c13e7d61fdd56211ca43366c8f23dbd",
+          "image_id": "sha256:f37e028d3eea9eb8b213fcba76fd08d9d85821029c41d084342e9943692b1c6d",
+          "revision_label": "3e4662052f54be15c5493dfafefc43aaa69b8838",
+          "version": "1.19.1"
+        }
+      },
+      "buildkit_attestations": [
+        {
+          "manifest": "sha256:257dd3c44a82d8fbdd070faa4d0316236e87b0068518be644c6f72850523833e",
+          "for_image": "sha256:4198faeff88f237c9f2f938e2713cae3116fab631006a47876df7753f25cca37",
+          "layers": [
+            "sha256:71cb825a03c4e9c9662886c3d02e3c55af491144d607f58e27afa51b66519747"
+          ]
+        },
+        {
+          "manifest": "sha256:d54351aa9df6f5c66a91da18c11a62fa0d8509150bc8ffd8e8240afbcae4979b",
+          "for_image": "sha256:ffdf81b4de99261dea5fa86dbbfedbab8c13e7d61fdd56211ca43366c8f23dbd",
+          "layers": [
+            "sha256:8814befb44676bd3aeb5a8d403d0f20dbf7ab3d9057b7180db664c55350dc28b"
+          ]
+        }
+      ]
+    },
+    {
+      "service": "control-plane-ui",
+      "archive": "control-plane-ui.oci.tar",
+      "archive_sha256": "7c14d4aea987670d5cf3b508882e054f5806a8dca030c2d3d0fdc09781d6dd39",
+      "canonical_repository": "ghcr.io/stoa-platform/control-plane-ui",
+      "build_source": "3e4662052f54be15c5493dfafefc43aaa69b8838",
+      "version": "1.13.9",
+      "proposed_local_oci_index": "sha256:bde502ba448b51941137c446df311023359fba7597843251a2ee12c933e822e7",
+      "children": {
+        "arm64": {
+          "platform": {
+            "architecture": "arm64",
+            "os": "linux"
+          },
+          "manifest": "sha256:67a615a0b275f28123cd4d3027899f4058ae0cc9738be7db4a44c2040a3009e7",
+          "image_id": "sha256:9591fed4c363172651a72f4c0694fcf3c20b0679652d1147149ed5ef0dc0257a",
+          "revision_label": "3e4662052f54be15c5493dfafefc43aaa69b8838",
+          "version": "1.13.9"
+        },
+        "amd64": {
+          "platform": {
+            "architecture": "amd64",
+            "os": "linux"
+          },
+          "manifest": "sha256:9a73795e10415eb21edec537e5a22f1f3d360f9b3a8d3774149fb7b0b64f3a21",
+          "image_id": "sha256:1e31e27163edeec1fc23ec8b728c16d2394e9e72b8efafea432f461f2b3de4ad",
+          "revision_label": "3e4662052f54be15c5493dfafefc43aaa69b8838",
+          "version": "1.13.9"
+        }
+      },
+      "buildkit_attestations": [
+        {
+          "manifest": "sha256:40317fca70696ef9ad7befcb6e84d5b8de67f987317563dca6a599b5ea33a13c",
+          "for_image": "sha256:67a615a0b275f28123cd4d3027899f4058ae0cc9738be7db4a44c2040a3009e7",
+          "layers": [
+            "sha256:dfc919ea3ba6d44c8f4df1a08a758a77df52890db2b5a6670c160d3bdd8fbf5a"
+          ]
+        },
+        {
+          "manifest": "sha256:d4f212cf4a1b3d3feffacf82d5bdccd702f3df8ff74e7b2004c74888b3fb46fe",
+          "for_image": "sha256:9a73795e10415eb21edec537e5a22f1f3d360f9b3a8d3774149fb7b0b64f3a21",
+          "layers": [
+            "sha256:76379e75af7526e18fa05acfcbe6e4735b6f3d50ca9b19b2fed77ea95a82dbaf"
+          ]
+        }
+      ]
+    },
+    {
+      "service": "portal",
+      "archive": "portal.oci.tar",
+      "archive_sha256": "8411a6336a8d3a9ee9df61d3c5ae55725c6a0c792c2f9d4963080bd5493ed052",
+      "canonical_repository": "ghcr.io/stoa-platform/portal",
+      "build_source": "3e4662052f54be15c5493dfafefc43aaa69b8838",
+      "version": "1.6.4",
+      "proposed_local_oci_index": "sha256:4900deb20db7d2a2de8cc9db5844918ffe5e978fc215c28bab8b41d0b4e94ca0",
+      "children": {
+        "arm64": {
+          "platform": {
+            "architecture": "arm64",
+            "os": "linux"
+          },
+          "manifest": "sha256:7bf2cdffa8adb287d226c9cea9f7e6984dc9611e3bc727a996ed822e132269a3",
+          "image_id": "sha256:a466fffbf1198c9d3bcf8c5e141fa1fc400367beec770d5dd59578a7aa16a323",
+          "revision_label": "3e4662052f54be15c5493dfafefc43aaa69b8838",
+          "version": "1.6.4"
+        },
+        "amd64": {
+          "platform": {
+            "architecture": "amd64",
+            "os": "linux"
+          },
+          "manifest": "sha256:82b2222da12a140918528557580b70b04057ffe11d98e4fa6ddf9b207d748189",
+          "image_id": "sha256:31de3f9a8e39e769cb1baaaabf5e7d4af14fc88f3e3b6443f2fd7b076ad1c080",
+          "revision_label": "3e4662052f54be15c5493dfafefc43aaa69b8838",
+          "version": "1.6.4"
+        }
+      },
+      "buildkit_attestations": [
+        {
+          "manifest": "sha256:14a507ca4f9e04468eb034e064cbe370700690e0d016723686f7fb5fe875c80f",
+          "for_image": "sha256:7bf2cdffa8adb287d226c9cea9f7e6984dc9611e3bc727a996ed822e132269a3",
+          "layers": [
+            "sha256:9719ed1a515c238c9713bb92b19a885c473609c7ea19543902d209e887f4b2ff"
+          ]
+        },
+        {
+          "manifest": "sha256:9249f2647ec78d9d056d6c4ec4dcb1333c8eb0a5f75e9c55a25130dd1d167b1e",
+          "for_image": "sha256:82b2222da12a140918528557580b70b04057ffe11d98e4fa6ddf9b207d748189",
+          "layers": [
+            "sha256:79fe5e814cead01b8774a07c188fe9ca8001d77e7437060b09cb3ef5f74b60aa"
+          ]
+        }
+      ]
+    },
+    {
+      "service": "stoa-gateway",
+      "archive": "stoa-gateway.oci.tar",
+      "archive_sha256": "439bd56b7c7523d208ebfdbe7e33b24527dbd038eea3d48557c10dd9605e3031",
+      "canonical_repository": "ghcr.io/stoa-platform/stoa-gateway",
+      "build_source": "a6e337c3a569acbb56193931bb6b49d808a412af",
+      "version": "0.9.54",
+      "proposed_local_oci_index": "sha256:cf97f6c58101803353c73a86881beeec60442bf026fe1317b64c6c09e5bad371",
+      "children": {
+        "arm64": {
+          "platform": {
+            "architecture": "arm64",
+            "os": "linux"
+          },
+          "manifest": "sha256:87f5cdeafb799e0b0cc7c37f6b33278a4556b3b762af0e65d3d8f601c19c1fcc",
+          "image_id": "sha256:687daa9232480a56c3fcc49d85c304327fec814574d289b06589efec5e1fe38a",
+          "revision_label": "a6e337c3a569acbb56193931bb6b49d808a412af",
+          "version": "0.9.54"
+        },
+        "amd64": {
+          "platform": {
+            "architecture": "amd64",
+            "os": "linux"
+          },
+          "manifest": "sha256:487c968c196c5cbd8df7e3a8226863dcaed4512d40b2481aab225841bffb53a7",
+          "image_id": "sha256:acd7eddf2cc0c2c3fd0ebe58d2c1ba84d49b9e22a3946341a27f0ce49180c9c1",
+          "revision_label": "a6e337c3a569acbb56193931bb6b49d808a412af",
+          "version": "0.9.54"
+        }
+      },
+      "buildkit_attestations": [
+        {
+          "manifest": "sha256:c6b61777199f59942c462e731341e05740b8b1a9cc69f84412420f714c9e7829",
+          "for_image": "sha256:87f5cdeafb799e0b0cc7c37f6b33278a4556b3b762af0e65d3d8f601c19c1fcc",
+          "layers": [
+            "sha256:3d9b18393c79072a637eea2d93a8dc040ee9fda0039ae28c217208336e5eb344"
+          ]
+        },
+        {
+          "manifest": "sha256:0d4dd9ad561bc2e7cfe6a4a2302e5722b7c00b65d81b428fe1f5de4b691d27fb",
+          "for_image": "sha256:487c968c196c5cbd8df7e3a8226863dcaed4512d40b2481aab225841bffb53a7",
+          "layers": [
+            "sha256:8852f41759549d532920f7314cf87c4c8760ac43260b0d0cf17c81b2d2b12cfe"
+          ]
+        }
+      ]
+    }
+  ]
+}

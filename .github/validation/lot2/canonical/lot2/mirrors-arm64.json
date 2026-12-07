@@ -1,0 +1,15 @@
+{
+  "docker.redpanda.com/redpandadata/redpanda:v24.1.1@sha256:3387a7ac6b2307129032562bf957653de13373a2748f82de7ab588a39d50b88d": "mirror.gcr.io/redpandadata/redpanda@sha256:3387a7ac6b2307129032562bf957653de13373a2748f82de7ab588a39d50b88d",
+  "grafana/grafana:10.2.2@sha256:d8464a9c6a395a9045f615c7d6e7312c00f2936a28575dc9b1bc4cedf50c0152": "mirror.gcr.io/grafana/grafana@sha256:d8464a9c6a395a9045f615c7d6e7312c00f2936a28575dc9b1bc4cedf50c0152",
+  "grafana/loki:2.9.3@sha256:40ec9159365409fd3f49370ca184ee20ef932711125673dd4979fbae422c0b9b": "mirror.gcr.io/grafana/loki@sha256:40ec9159365409fd3f49370ca184ee20ef932711125673dd4979fbae422c0b9b",
+  "grafana/promtail:2.9.3@sha256:b338a29de45ef8ffa96f882f3a36306b1e61262b2a560ff523e0e2633cccbbc4": "mirror.gcr.io/grafana/promtail@sha256:b338a29de45ef8ffa96f882f3a36306b1e61262b2a560ff523e0e2633cccbbc4",
+  "grafana/tempo:2.3.1@sha256:01862bb0981ece845eeb3a1b07171373d1212158480184e6b086d9f56cfe5963": "mirror.gcr.io/grafana/tempo@sha256:01862bb0981ece845eeb3a1b07171373d1212158480184e6b086d9f56cfe5963",
+  "nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00": "mirror.gcr.io/library/nginx@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00",
+  "opensearchproject/data-prepper:2.14.0@sha256:d9f44eec35ae19d967eaa0baf7dd21b7e29afa573ea302aaf818fcb2b9a0424e": "public.ecr.aws/opensearchproject/data-prepper@sha256:d9f44eec35ae19d967eaa0baf7dd21b7e29afa573ea302aaf818fcb2b9a0424e",
+  "opensearchproject/opensearch-dashboards:2.11.0@sha256:222bd51b1eac6e031de72ec2861b45e38ab3250f42df688711920a147a6c26c2": "public.ecr.aws/opensearchproject/opensearch-dashboards@sha256:222bd51b1eac6e031de72ec2861b45e38ab3250f42df688711920a147a6c26c2",
+  "opensearchproject/opensearch:2.11.0@sha256:290e8287521ca1cf7056a28ccf5e7d1abefba4632140197011c8f3e14186825d": "public.ecr.aws/opensearchproject/opensearch@sha256:290e8287521ca1cf7056a28ccf5e7d1abefba4632140197011c8f3e14186825d",
+  "postgres:15-alpine@sha256:aae6554de426ae1990f1a939ff183a0299146cf7142a6f4c379c3357af9cc2d8": "mirror.gcr.io/library/postgres@sha256:aae6554de426ae1990f1a939ff183a0299146cf7142a6f4c379c3357af9cc2d8",
+  "prom/alertmanager:v0.27.0@sha256:2fbdd4c66d91e740fe3fd462d8f52fc3d305a5b403bab3a58feb62be237a84fb": "mirror.gcr.io/prom/alertmanager@sha256:2fbdd4c66d91e740fe3fd462d8f52fc3d305a5b403bab3a58feb62be237a84fb",
+  "prom/prometheus:v2.48.0@sha256:de2b72916aef975374e4fd6506dfe54cc34e031f24d3b8e281f00375e04c494c": "mirror.gcr.io/prom/prometheus@sha256:de2b72916aef975374e4fd6506dfe54cc34e031f24d3b8e281f00375e04c494c",
+  "python:3.11-slim@sha256:31afb5c02f25b87e006154aaa615a394ab6b955b0f9d48c02612e6c7357b3b52": "mirror.gcr.io/library/python@sha256:31afb5c02f25b87e006154aaa615a394ab6b955b0f9d48c02612e6c7357b3b52"
+}

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -eu
+args=()
+while (($#)); do
+  case $1 in
+    docker-compose.demo.yml) args+=("$1" -f replay-local.yml) ;;
+    up) args+=(up --no-build) ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+exec "$STOA_REPLAY_DOCKER" --context desktop-linux "${args[@]}"

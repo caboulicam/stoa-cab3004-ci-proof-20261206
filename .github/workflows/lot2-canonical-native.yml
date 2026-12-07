@@ -1,0 +1,91 @@
+name: STOA lot 2 canonical cold demo on native runners
+
+on:
+  push:
+    branches: [verify-lot2-61012615-canonical]
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    name: Canonical cold pull and signed-MCP demo on native ${{ matrix.arch }}
+    if: github.repository == 'caboulicam/stoa-cab3004-ci-proof-20261206'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04, kernel: x86_64, github_arch: X64}
+          - {arch: arm64, runner: ubuntu-24.04-arm, kernel: aarch64, github_arch: ARM64}
+    env:
+      INTEGRATION_REVISION: cbefdefc86f919d6ce2d992ffb186344cf44ecba
+      STOA_LOT2_ARCH: ${{ matrix.arch }}
+      EXPECTED_KERNEL_ARCH: ${{ matrix.kernel }}
+      EXPECTED_RUNNER_ARCH: ${{ matrix.github_arch }}
+      STOA_LOT2_DOCKER_CONTEXT: default
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          path: proof-config
+          sparse-checkout: .github/validation/lot2
+          sparse-checkout-cone-mode: false
+
+      - name: Require a cold native engine and usable resources
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          if ! command -v rg >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ripgrep; fi
+          {
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+            test "$RUNNER_ARCH" = "$EXPECTED_RUNNER_ARCH"
+            test "$(uname -m)" = "$EXPECTED_KERNEL_ARCH"
+            uname -sm
+            docker info --format 'engine={{.OSType}}/{{.Architecture}} CPUs={{.NCPU}} RAM={{.MemTotal}}'
+            docker compose version
+            docker version --format '{{.Server.Version}}'
+            free -h
+            df -h / "$RUNNER_TEMP"
+            test "$(df -BG --output=avail / | tail -n 1 | tr -dc 0-9)" -ge 10
+            test "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" -ge 7000000
+            if (( $(sysctl -n vm.max_map_count) < 262144 )); then sudo sysctl -w vm.max_map_count=262144; fi
+          } 2>&1 | tee evidence/native-runner.txt
+
+      - name: Start two isolated clones with the immutable canonical pins
+        run: |
+          set -euo pipefail
+          support="$PWD/proof-config/.github/validation/lot2"
+          cp -R "$support/canonical/lot2" .
+          git clone --quiet --single-branch --no-tags --branch lot2-canonical-source-61012615 https://github.com/caboulicam/stoa-cab3004-ci-proof-20261206.git candidate
+          test "$(git -C candidate rev-parse HEAD)" = "$INTEGRATION_REVISION"
+          git -C candidate switch -c fix/demo-stabilization
+          git -C candidate rev-parse HEAD > evidence/source-sha.txt
+          bash candidate/deploy/docker-compose/test/test-demo-overlay.sh > evidence/overlay-check.txt
+          STOA_LOT2_NATIVE_DOCKER=$(command -v docker)
+          STOA_LOT2_NATIVE_GIT=$(command -v git)
+          export STOA_LOT2_NATIVE_DOCKER STOA_LOT2_NATIVE_GIT
+          export STOA_LOT2_DIAGNOSTICS="$PWD/evidence"
+          export PATH="$support:$PATH"
+          python3 -B "$support/prepare-jwks-fixture.py" lot2/run-pair.sh "$support/swap-jwks-function.sh"
+          bash lot2/run-pair.sh "$STOA_LOT2_ARCH" > "evidence/replay-$STOA_LOT2_ARCH.txt" 2> "evidence/replay-$STOA_LOT2_ARCH-stderr.txt"
+          grep -q '^GET /ready: 503 (tool policy unavailable)$' "evidence/replay-$STOA_LOT2_ARCH.txt"
+          grep -q '^Both public fingerprints were retained$' "evidence/replay-$STOA_LOT2_ARCH.txt"
+          grep -q '^Unchanged installation B$' "evidence/replay-$STOA_LOT2_ARCH.txt"
+          printf 'Native canonical cold budget, boot and both signed-MCP trust cases passed.\n' > evidence/verdict.txt
+
+      - name: Collect redacted logs even after a failed gate
+        if: always()
+        run: |
+          mkdir -p evidence
+          python3 -B proof-config/.github/validation/lot2/canonical/lot2/retain-proof.py "$STOA_LOT2_ARCH"
+
+      - name: Upload canonical native proof
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lot2-61012615-canonical-${{ matrix.arch }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
