@@ -9,7 +9,7 @@ swap_jwks() {
     service_image=$("${dock[@]}" inspect --format '{{.Image}}' "$(compose "$variant" ps -q control-plane-api)")
     public_jwks=$(cat "$run/$foreign/trust-file")
     trust_file=$(cat "$run/$variant/trust-target")
-    [[ $trust_file == /run/stoa-policy/policy-trust.jwks.json ]]
+    [[ $trust_file == /run/stoa-policy/trust.jwks.json ]]
     compose "$variant" stop stoa-gateway >&2
     "${dock[@]}" run --rm -i --pull never --network none --platform "linux/$arch" --user 0:0 \
         --mount "type=volume,source=$volume,target=/run/stoa-policy" \
@@ -21,7 +21,7 @@ import os
 from pathlib import Path
 import tempfile
 
-public_jwks = Path('/run/stoa-policy/policy-trust.jwks.json')
+public_jwks = Path('/run/stoa-policy/trust.jwks.json')
 prior = public_jwks.read_bytes()
 replacement = Path('/incoming.jwks.json').read_bytes()
 for payload in (prior, replacement):
