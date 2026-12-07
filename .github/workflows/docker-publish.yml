@@ -195,6 +195,7 @@ jobs:
           test "$VERIFY" = true
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$CANDIDATE")" = "$PLATFORM"
           image_id=$(docker image inspect --format '{{.Id}}' "$CANDIDATE")
+          if [[ $PLATFORM == linux/arm64 ]]; then export APP_VERSION=0.0.0-proof-mismatch; fi
           python3 -B scripts/ci/verify_image_version.py --image-tags "$image_id"
           echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
 
