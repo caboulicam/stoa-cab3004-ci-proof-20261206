@@ -68,7 +68,7 @@ known={
  'prepper': {'sink_auth_failure':r'401 Unauthorized|security_exception','invalid_configuration':r'InvalidPluginConfiguration|Failed to load pipeline','sink_tls_failure':r'SSLHandshakeException|PKIX path'},
  'nginx': {'upstream_dns_error':r'host not found in upstream'},
  'promtail': {'source_unavailable':r'Unable to get docker data|permission denied|Failed to reload'},
- 'startup.log': {'pull_manifest_failure':r'no matching manifest|manifest unknown','health_gate_failure':r'is unhealthy|dependency failed to start','host_port_conflict':r'address already in use|port is already allocated'},
+ 'startup.log': {'pull_manifest_failure':r'no matching manifest|manifest unknown','health_gate_failure':r'is unhealthy|dependency failed to start','host_port_conflict':r'address already in use|port is already allocated','unexpected_one_shot_exit':r'container .* exited [(]0[)]','port_display_failed':r'Could not determine the published port','application_not_healthy':r'application not healthy after'},
 }
 for file, rules in known.items():
  s=(d/file).read_text(errors='replace')

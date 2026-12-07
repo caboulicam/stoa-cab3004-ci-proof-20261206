@@ -41,6 +41,10 @@ services:
 
   stoa-gateway:
     build: !reset null
+    depends_on:
+      # Compose must wait for one-shot topic creation to finish, not stay running.
+      redpanda-init:
+        condition: service_completed_successfully
     image: ghcr.io/stoa-platform/stoa-gateway:0.9.53@sha256:17e5e40b8e9a40dbfc5634e7d6beb2c5cc2b45fb9f83944a41e6a50a62597719
     container_name: !reset null
     healthcheck:
@@ -90,6 +94,9 @@ services:
   prometheus: {container_name: !reset null}
   data-prepper:
     container_name: !reset null
+    depends_on:
+      opensearch-init:
+        condition: service_completed_successfully
     healthcheck:
       # Data Prepper serves its running pipeline list, not /health.
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4900/list"]
