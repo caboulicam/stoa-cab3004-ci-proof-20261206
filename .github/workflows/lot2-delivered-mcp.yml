@@ -1,0 +1,62 @@
+name: Replay signed MCP after delivered demo startup
+
+on:
+  push:
+    branches: [verify-lot2-delivered-signed-mcp]
+
+permissions:
+  contents: read
+
+jobs:
+  signed-mcp:
+    name: Signed MCP on native ${{ matrix.arch }}
+    if: github.repository == 'caboulicam/stoa-cab3004-ci-proof-20261206'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, kernel: x86_64, runner: ubuntu-24.04 }
+          - { arch: arm64, kernel: aarch64, runner: ubuntu-24.04-arm }
+    env:
+      REVISION: b32183dbe489a110da08fad4230443d5b588eb12
+      KERNEL: ${{ matrix.kernel }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          path: proof
+          sparse-checkout: .github/validation/lot2/canonical/lot2/replay-support
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: stoa-platform/stoa
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+          path: candidate
+      - name: Invoke the delivered command directly on the native runner
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          test "$(git -C candidate rev-parse HEAD)" = "$REVISION"
+          test "$(uname -m)" = "$KERNEL"
+          test "$(docker info --format '{{.OSType}}/{{.Architecture}}')" = "linux/$KERNEL"
+          git -C candidate rev-parse HEAD | tee evidence/revision.txt
+          make -C candidate demo-up 2>&1 | tee evidence/startup.txt
+      - name: Verify the API JWS, auth and allowlist from the new local key material
+        run: |
+          set -euo pipefail
+          directory=candidate/deploy/docker-compose
+          compose=(docker compose --project-directory "$directory"
+            -f "$directory/docker-compose.yml" -f "$directory/docker-compose.demo.yml" --profile demo)
+          runtime="$directory/.demo-runtime"
+          server_id=$("${compose[@]}" config --format json |
+            jq -er '.services["stoa-gateway"].environment.STOA_MCP_SERVER_ID')
+          replay=proof/.github/validation/lot2/canonical/lot2/replay-support/mcp-replay.py
+          python3 -B "$replay" --gateway 8081 --keycloak 8080 --api-port 8000 --server-id "$server_id"             --reader-key "$runtime/policy-reader.pem" --invoker-key "$runtime/mcp-invoker.pem"             --jwks "$runtime/policy-trust.jwks.json" | tee evidence/mcp.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: signed-mcp-${{ matrix.arch }}
+          path: evidence/
+          if-no-files-found: error
