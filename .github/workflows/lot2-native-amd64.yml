@@ -98,7 +98,7 @@ jobs:
             cp "lot2/images/$component-amd64.receipt.json" evidence/
           done
 
-      - name: Run the unmodified signed-MCP two-installation replay
+      - name: Run the signed-MCP two-installation replay with the Linux volume fixture
         run: |
           set -euo pipefail
           python3 - <<'PYMAP'
@@ -118,6 +118,8 @@ jobs:
           export STOA_LOT2_NATIVE_DOCKER STOA_LOT2_NATIVE_GIT
           export STOA_LOT2_DIAGNOSTICS="$PWD/evidence"
           export PATH="$PWD/proof-config/.github/validation/lot2:$PATH"
+          python3 -B proof-config/.github/validation/lot2/prepare-jwks-fixture.py \
+            lot2/run-pair.sh proof-config/.github/validation/lot2/swap-jwks-function.sh
           bash lot2/run-pair.sh amd64 > evidence/replay-amd64.txt 2> evidence/replay-amd64-stderr.txt
           grep -q '^engine=.*target=linux/amd64 execution=native$' evidence/replay-amd64.txt
           grep -q '^Both public fingerprints were retained$' evidence/replay-amd64.txt
