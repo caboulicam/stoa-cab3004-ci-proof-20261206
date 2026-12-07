@@ -26,6 +26,10 @@ services:
     build: !reset null
     image: ghcr.io/stoa-platform/portal:1.6.4@sha256:bdb7bbd1edabdb23e9f42610b701221bc99a762119d256c6ba6a3152723b355b
     container_name: !reset null
+    # Keep nginx's upstream name without imposing a global container name.
+    networks:
+      stoa-network:
+        aliases: [stoa-portal]
     # Pass the base Compose build arguments to the published portal at startup.
     environment:
       VITE_BASE_DOMAIN: localhost
@@ -64,7 +68,10 @@ services:
     depends_on:
       stoa-gateway-connect:
         condition: service_started
-  mock-backend: {container_name: !reset null}
+  mock-backend:
+    container_name: !reset null
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9090/ping || exit 1"]
   echo-backend: {container_name: !reset null}
   traffic-seeder:
     container_name: !reset null
@@ -79,13 +86,34 @@ services:
   opensearch-dashboards: {container_name: !reset null}
   opensearch-init: {container_name: !reset null}
   prometheus: {container_name: !reset null}
-  data-prepper: {container_name: !reset null}
+  data-prepper:
+    container_name: !reset null
+    healthcheck:
+      # Data Prepper serves its running pipeline list, not /health.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4900/list"]
   tempo: {container_name: !reset null}
   grafana: {container_name: !reset null}
   oauth2-proxy: {container_name: !reset null}
-  alertmanager: {container_name: !reset null}
+  alertmanager:
+    container_name: !reset null
+    volumes:
+      - ./config/alertmanager/alertmanager.demo.yml:/etc/alertmanager/alertmanager.yml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9093/alertmanager/-/healthy"]
   loki: {container_name: !reset null}
-  promtail: {container_name: !reset null}
+  promtail:
+    container_name: !reset null
+    healthcheck:
+      # The pinned image has bash, but no wget or curl.
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9080;
+          printf 'GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3;
+          IFS=' ' read -r proto status rest <&3;
+          [[ "$$status" == 200 ]]
   vault-agent: {container_name: !reset null}
   openldap: {container_name: !reset null}
   federation-gateway: {container_name: !reset null}

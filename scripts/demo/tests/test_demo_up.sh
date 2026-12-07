@@ -10,9 +10,11 @@ trap 'printf "Demo regression failed at line %s\n" "$LINENO" >&2' ERR
 fixture=$(cd -- "$fixture" && pwd -P)
 compose_dir="$fixture/deploy/docker-compose"
 env_file="$compose_dir/.env"
-mkdir -p "$fixture/scripts/demo" "$compose_dir" "$fixture/bin"
+cert_dir="$compose_dir/config/opensearch/certs"
+cert_files=(root-ca.pem esnode.pem esnode-key.pem kirk.pem kirk-key.pem)
+mkdir -p "$fixture/scripts/demo" "${cert_dir%/*}" "$fixture/bin"
 cp "$repo_root/Makefile" "$fixture/"
-cp "$repo_root/scripts/demo/"{gen-env,demo-up,demo-down}.sh "$fixture/scripts/demo/"
+cp "$repo_root/scripts/demo/"{gen-env,demo-up,demo-down,generate-opensearch-tls}.sh "$fixture/scripts/demo/"
 cp "$repo_root/deploy/docker-compose/"{.env.example,docker-compose.yml,docker-compose.demo.yml} "$compose_dir/"
 
 export DOCKER_CALL="$fixture/docker-call"
@@ -23,6 +25,10 @@ cat > "$fixture/bin/docker" <<'EOF'
 printf '%s\n' "$PWD" "$@" >> "$DOCKER_CALL"
 case "$*" in
     'compose version --short') printf '%s\n' "${STUB_COMPOSE_VERSION:-v2.24.4-desktop.1}" ;;
+    *' up -d --wait --wait-timeout 300')
+        for file in root-ca.pem esnode.pem esnode-key.pem kirk.pem kirk-key.pem; do
+            [[ -s "config/opensearch/certs/$file" ]] || exit 1
+        done ;;
     *' port control-plane-ui 8080') printf '0.0.0.0:%s\n' "${PORT_CONSOLE:-${STUB_CONSOLE_PORT:-3000}}" ;;
     *' port portal 8080') printf '[::]:%s\n' "${PORT_PORTAL:-${STUB_PORTAL_PORT:-3002}}" ;;
     *' port stoa-gateway 8080') printf '0.0.0.0:%s\n' "${PORT_GATEWAY:-${STUB_GATEWAY_PORT:-8081}}" ;;
@@ -71,12 +77,22 @@ fi
 version_call | assert_calls
 grep -Fq 'Docker Compose 2.24.4 or newer is required' "$fixture/output"
 [[ ! -e "$env_file" ]]
+[[ ! -e "$cert_dir" ]]
 
 make -C "$fixture" demo-up > "$fixture/output" 2>&1
 assert_up
 awk -F= 'length($2) == 48 && $2 !~ /[^[:xdigit:]]/ { print $2 }' "$env_file" > "$fixture/generated-values"
 [[ -s "$fixture/generated-values" ]]
 assert_addresses 3000 3002 8081
+openssl verify -CAfile "$cert_dir/root-ca.pem" "$cert_dir/esnode.pem" "$cert_dir/kirk.pem" >/dev/null
+mkdir "$fixture/saved-certs"
+for file in "${cert_files[@]}"; do
+    cp "$cert_dir/$file" "$fixture/saved-certs/"
+done
+if grep -Fq 'PRIVATE KEY' "$fixture/output"; then
+    printf 'Demo output exposed private key material\n' >&2
+    exit 1
+fi
 
 cat >> "$env_file" <<'EOF'
 
@@ -90,6 +106,9 @@ STUB_CONSOLE_PORT=3300 STUB_PORTAL_PORT=3302 STUB_GATEWAY_PORT=8381 \
 cmp -s "$env_file" "$fixture/saved-env"
 assert_up
 assert_addresses 3300 3302 8381
+for file in "${cert_files[@]}"; do
+    cmp -s "$cert_dir/$file" "$fixture/saved-certs/$file"
+done
 
 PORT_CONSOLE=4000 PORT_PORTAL=4002 PORT_GATEWAY=9081 STUB_COMPOSE_VERSION=5.3.0 \
     make -C "$fixture" demo-up > "$fixture/output" 2>&1
@@ -107,6 +126,16 @@ fi
     compose_call port control-plane-ui 8080
 } | assert_calls
 grep -Fq 'Could not determine the published port for Console' "$fixture/output"
+
+mv "$cert_dir/kirk.pem" "$fixture/"
+if make -C "$fixture" demo-up > "$fixture/output" 2>&1; then
+    printf 'Demo startup accepted incomplete OpenSearch TLS material\n' >&2
+    exit 1
+fi
+version_call | assert_calls
+grep -Fq 'kirk.pem' "$fixture/output"
+[[ ! -e "$cert_dir/kirk.pem" ]]
+cmp -s "$cert_dir/kirk-key.pem" "$fixture/saved-certs/kirk-key.pem"
 
 make -C "$fixture" demo-down
 compose_call down | assert_calls

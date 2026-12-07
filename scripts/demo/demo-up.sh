@@ -18,6 +18,8 @@ if [[ ! -e .env && ! -L .env ]]; then
     "$script_dir/gen-env.sh"
 fi
 
+"$script_dir/generate-opensearch-tls.sh"
+
 compose=(docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile demo)
 "${compose[@]}" up -d --wait --wait-timeout 300
 

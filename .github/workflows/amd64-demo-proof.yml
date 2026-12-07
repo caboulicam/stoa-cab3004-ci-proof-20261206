@@ -1,7 +1,7 @@
 name: Native AMD64 Compose proof
 on:
   push:
-    branches: [verify-amd64-demo]
+    branches: [verify-amd64-demo-full]
 permissions:
   contents: read
 jobs:
@@ -13,5 +13,5 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Run isolated Compose proof on native Linux AMD64
+      - name: Run the documented demo command on native AMD64
         run: bash .github/workflows/amd64-demo-proof.sh

@@ -52,6 +52,16 @@ Artifact archive (`demo-dry-run.sh` only): `${STOA_AUDIT_ARCHIVE_DIR:-tmp}/demo-
 
 **Contract dependency**: `reset-demo.sh` and the seed-state probe in `pre-demo-check.sh` assume the cp-api demo reset endpoints (`POST /api/v1/demo/reset`, `GET /api/v1/demo/status`). Until those endpoints merge, the scripts will fail fast with a non-zero exit and a diagnostic on stderr — that is the intended behavior.
 
+## Local Compose Demo
+
+From the repository root, `make demo-up` starts the local demo with the published
+images. It requires Docker Compose 2.24.4 or newer and OpenSSL. On the first run
+it generates OpenSearch TLS files in the private
+`deploy/docker-compose/config/opensearch/certs/` directory. Later runs reuse the
+files. If that path contains an incomplete set, restore the missing files or
+move the existing directory aside before retrying. The demo Alertmanager keeps
+alerts local with a discard receiver.
+
 ## Quick Start
 
 ```bash
