@@ -78,7 +78,16 @@ jobs:
               "$directory/evidence/index.spdx.json"
             cosign verify "${signatures[@]}" "$ref" >/dev/null
             cosign verify-attestation --type spdxjson "${signatures[@]}" "$ref" >/dev/null
-            gh attestation verify "oci://$ref" --repo "$GITHUB_REPOSITORY" \
+            child_digest=$(jq -er --arg arch "$ARCH" '.children[$arch]' "$publication")
+            child="${ref%@*}@$child_digest"
+            cosign verify "${signatures[@]}" "$child" >/dev/null
+            cosign verify-attestation --type spdxjson "${signatures[@]}" "$child" >/dev/null
+            sbom_digest=$(sha256sum "$directory/evidence/$ARCH.spdx.json" | cut -d ' ' -f1)
+            jq -e --arg document "DocumentRef-$ARCH" --arg digest "$sbom_digest" '
+              any(.externalDocumentRefs[]; .externalDocumentId == $document
+                and .checksum.algorithm == "SHA256" and .checksum.checksumValue == $digest)
+            ' "$directory/evidence/index.spdx.json"
+            gh attestation verify "oci://$ref" --bundle-from-oci --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/docker-publish.yml" \
               --source-digest "$SOURCE_SHA" --source-ref "$SOURCE_REF"
             printf '%s %s %s\n' "$PLATFORM" "$ref" "$image_id" | tee -a evidence/registry-verification.txt
