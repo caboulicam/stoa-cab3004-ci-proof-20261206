@@ -27,6 +27,7 @@ cd "$root/deploy/docker-compose"
 "${c[@]}" config --format json >"$out/compose.json"
 jq -e '.services | (length == 29) and has("promtail") and has("data-prepper") and has("alertmanager") and has("nginx") and all(.[]; (.build == null and .container_name == null and .privileged != true and .network_mode != "host"))' "$out/compose.json" >/dev/null
 jq -e '[.networks[],.volumes[]] | all(.[]; .external != true)' "$out/compose.json" >/dev/null
+jq -e '[.services[] | .ports[]? | [.published,.protocol]] | group_by(.) | all(length == 1)' "$out/compose.json" >/dev/null
 rm "$out/compose.json" .env
 cd "$root"
 start=$(date +%s)
