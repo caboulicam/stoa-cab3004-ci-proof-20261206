@@ -111,7 +111,7 @@ from pathlib import Path
 lines=[l for l in Path(sys.argv[1]).read_text(errors='replace').splitlines() if 'Tool policy unavailable; not ready' in l]
 reasons=set()
 for l in lines:
- for m in re.finditer(r'reason["\]*\s*[:=]\s*["\]*([a-z][a-z0-9_]{2,64})',l):
+ for m in re.finditer(r'reason[^a-zA-Z0-9_]{0,15}([a-z][a-z0-9_]{2,64})',l):
   reasons.add(m.group(1))
 print('Gateway structured policy reasons:', ', '.join(sorted(reasons)) or 'not captured')
 PYREASON
