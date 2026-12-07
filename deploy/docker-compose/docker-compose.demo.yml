@@ -335,6 +335,8 @@ services:
   opensearch-init: {container_name: !reset null}
   prometheus: {container_name: !reset null}
   data-prepper:
+    # Pin the multi-platform index so the demo uses native images on both architectures.
+    image: opensearchproject/data-prepper:2.14.0@sha256:d9f44eec35ae19d967eaa0baf7dd21b7e29afa573ea302aaf818fcb2b9a0424e
     container_name: !reset null
     depends_on:
       opensearch-init:

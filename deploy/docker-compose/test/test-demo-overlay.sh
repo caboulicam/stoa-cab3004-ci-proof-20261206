@@ -102,6 +102,8 @@ render_config '*' | jq -e '
       error("A service still has a build or container_name key")
     elif .["db-migrate"].entrypoint != ["alembic", "upgrade", "head"] then
       error("db-migrate lost its Alembic entrypoint")
+    elif .["data-prepper"].image != "opensearchproject/data-prepper:2.14.0@sha256:d9f44eec35ae19d967eaa0baf7dd21b7e29afa573ea302aaf818fcb2b9a0424e" then
+      error("Data Prepper must use the multi-platform demo index")
     elif any(.["stoa-gateway", "stoa-gateway-link", "stoa-gateway-connect"];
       .healthcheck.disable == true or .healthcheck.test != ["CMD", "/app/stoa-gateway", "healthcheck"]) then
       error("Published gateways must have an enabled /app/stoa-gateway healthcheck in exec form")
