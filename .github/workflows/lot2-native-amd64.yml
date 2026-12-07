@@ -1,0 +1,144 @@
+name: STOA lot 2 native AMD64 archive replay
+
+on:
+  push:
+    branches: [verify-lot2-61012615-amd64]
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    if: github.repository == 'caboulicam/stoa-cab3004-ci-proof-20261206'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      STOA_LOT2_DOCKER_CONTEXT: default
+      REVISION: 61012615a75b59eb18884b393077ebea5b357398
+      MAIN_BASE: 999362b37687ebe1d174ce2f0402def257de4c2c
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check native runner, engine, and resource capacity
+        run: |
+          set -euo pipefail
+          mkdir -p evidence inputs
+          {
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+            test "$RUNNER_ARCH" = X64
+            test "$(uname -sm)" = 'Linux x86_64'
+            case "$(docker info --format '{{.Architecture}}')" in x86_64|amd64) ;; *) exit 1 ;; esac
+            uname -sm
+            docker info --format 'engine={{.OSType}}/{{.Architecture}} CPUs={{.NCPU}} RAM={{.MemTotal}} root={{.DockerRootDir}}'
+            docker version --format '{{.Server.Version}}'
+            docker compose version
+            docker image load --help | grep -- --platform
+            nproc
+            free -h
+            df -h / "$RUNNER_TEMP"
+            test "$(df -BG --output=avail / | tail -n 1 | tr -dc 0-9)" -ge 10
+            test "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" -ge 7000000
+            if (( $(sysctl -n vm.max_map_count) < 262144 )); then sudo sysctl -w vm.max_map_count=262144; fi
+            sysctl vm.max_map_count
+          } 2>&1 | tee evidence/native-runner.txt
+
+      - name: Download and verify the exact archives
+        env:
+          PACKET_ENDPOINT: ${{ secrets.STOA_LOT2_61012615_REPLAY_PACKET }}
+        run: |
+          set -euo pipefail
+          test -n "$PACKET_ENDPOINT"
+          cd inputs
+          for file in SHA256SUMS replay-inputs.zip control-plane-api.oci.tar control-plane-ui.oci.tar portal.oci.tar stoa-gateway.oci.tar; do
+            curl --fail --silent --show-error --retry 3 --connect-timeout 15 --max-time 240 "$PACKET_ENDPOINT/$file" -o "$file"
+          done
+          printf '%s  %s\n' c5d066155bffcf51775ad57faf924a17bbbe13e61c83a15fcc3a048e54c207b7 SHA256SUMS | sha256sum --check
+          sha256sum --strict --check SHA256SUMS | tee ../evidence/input-checksums.txt
+
+      - name: Retain the checked archives and the source bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lot2-61012615-exact-inputs
+          path: inputs/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Materialize the exact candidate source and archive layout
+        run: |
+          set -euo pipefail
+          unzip -q inputs/replay-inputs.zip
+          mkdir -p lot2/images
+          for archive in inputs/*.oci.tar; do ln "$archive" "lot2/images/${archive##*/}"; done
+          git init -q candidate
+          git -C candidate remote add origin https://github.com/stoa-platform/stoa.git
+          git -C candidate -c remote.origin.promisor=true -c remote.origin.partialclonefilter=blob:none fetch --filter=blob:none --no-tags origin "$MAIN_BASE:refs/heads/proof-base"
+          git -C candidate config remote.origin.promisor true
+          git -C candidate config remote.origin.partialclonefilter blob:none
+          git -C candidate fetch --quiet "$PWD/lot2/fix-demo-stabilization.bundle" fix/demo-stabilization:refs/heads/fix/demo-stabilization
+          git -C candidate switch --quiet fix/demo-stabilization
+          test "$(git -C candidate rev-parse HEAD)" = "$REVISION"
+          git -C candidate rev-parse HEAD > evidence/source-sha.txt
+          chmod +x lot2/version-bin/docker lot2/replay-support/full-replay-fixture/docker
+
+      - name: Import and verify the four executable manifest objects
+        run: |
+          set -euo pipefail
+          for component in control-plane-api control-plane-ui portal stoa-gateway; do
+            bash lot2/load-verify.sh "$component" amd64 2>&1 | tee "evidence/$component-verify.txt"
+            jq -e --arg service "$component" --slurpfile chain lot2/image-chain.json \
+              '($chain[0].components[] | select(.service == $service)) as $expected | .index_digest == $expected.proposed_local_oci_index and .children == $expected.children' \
+              "lot2/images/$component-amd64.receipt.json" >/dev/null
+            cp "lot2/images/$component-amd64.receipt.json" evidence/
+          done
+
+      - name: Run the unmodified signed-MCP two-installation replay
+        run: |
+          set -euo pipefail
+          bash lot2/run-pair.sh amd64 > >(tee evidence/replay-amd64.txt) 2> >(tee evidence/replay-amd64-stderr.txt >&2)
+          grep -q '^engine=.*target=linux/amd64 execution=native$' evidence/replay-amd64.txt
+          grep -q '^Both public fingerprints were retained$' evidence/replay-amd64.txt
+          grep -q '^GET /ready: 503 (tool policy unavailable)$' evidence/replay-amd64.txt
+          grep -q '^Unchanged installation B$' evidence/replay-amd64.txt
+          printf 'Native AMD64 replay and all status gates passed.\n' | tee evidence/verdict.txt
+
+      - name: Retain sanitized logs and runtime identities
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY'
+          import os, pathlib, re, shutil
+          base = pathlib.Path('lot2')
+          for replay in base.glob('replay-amd64.*'):
+              for name in ('a-start.txt', 'b-start.txt'):
+                  source = replay / name
+                  if source.is_file():
+                      shutil.copyfile(source, pathlib.Path('evidence') / name)
+          secrets = set()
+          for env_file in base.glob('replay-amd64.*/[ab]/deploy/docker-compose/.env'):
+              for line in env_file.read_bytes().splitlines():
+                  name, _, value = line.partition(b'=')
+                  if name.endswith((b'_KEY',b'_PASSWORD',b'_SECRET',b'_TOKEN')) and len(value)>=16:
+                      secrets.add(value.strip(b"'\""))
+          for file in pathlib.Path('evidence').glob('*.txt'):
+              data = file.read_bytes()
+              for value in secrets:
+                  data = data.replace(value, b'[REDACTED]')
+              data = re.sub(rb'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}', b'[REDACTED]', data)
+              data = re.sub(rb'(?i)(mcp-session-id[=:][ \t]*)[a-f0-9-]{25,}', rb'\1[REDACTED]', data)
+              if re.search(rb'-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----\r?\n[A-Za-z0-9+/]{20,}',data):
+                  file.write_text('Omitted because of a private-key pattern.\n')
+                  raise SystemExit(1)
+              file.write_bytes(data)
+          PY
+
+      - name: Upload the native AMD64 proof
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lot2-61012615-native-amd64-proof
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
