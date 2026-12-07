@@ -33,7 +33,7 @@ lines[i:i]=extra[1:]
 i=lines.index('  promtail:')+1
 lines[i:i]=['    profiles: [host-collector-excluded]', '    volumes: !reset []']
 i=lines.index('  alertmanager:')+1
-lines[i:i]=['    volumes: !override', f'      - {d}/alertmanager.local.yml:/etc/alertmanager/alertmanager.yml:ro', '      - alertmanager-data:/alertmanager']
+lines[i:i]=['    volumes: !override', f'      - {d}/alertmanager.local.yml:/etc/alertmanager/alertmanager.yml:ro', '      - alertmanager-data:/alertmanager', '    healthcheck:', '      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/alertmanager/-/healthy"]']
 (d/'alertmanager.local.yml').write_text('route:\n  receiver: discard\nreceivers:\n  - name: discard\n')
 (d/'alertmanager.local.yml').chmod(0o644)
 (d/'runner.yml').write_text('\n'.join(lines)+'\n')
@@ -75,7 +75,7 @@ chmod 0644 "$certs/"*.pem
 for f in "${cert_files[@]}"; do test -f "$certs/$f"; done
 openssl verify -CAfile "$certs/root-ca.pem" "$certs/esnode.pem" "$certs/kirk.pem"
 rm "$out/ca.key"
-echo 'Diagnostic overrides: Promtail excluded, localhost IPv4 mock probe, Alertmanager discard receiver'
+echo 'Diagnostic overrides: Promtail excluded, localhost IPv4 mock probe, Alertmanager discard receiver and prefixed probe'
 "${c[@]}" up -d --no-build --wait --wait-timeout 60 postgres > "$out/postgres-start.log" 2>&1 || true
 "${c[@]}" logs --no-color --tail 200 postgres > "$out/postgres.log" 2>&1
 python3 - "$out/postgres.log" <<'PYPG'
@@ -86,11 +86,10 @@ for k,p in {'init_script_ran':r'running .*01-init-db.sql','init_script_permissio
 PYPG
 db=$("${c[@]}" exec -T postgres psql -U stoa -d postgres -Atc "select 1 from pg_database where datname='keycloak'")
 if [[ "$db" != 1 ]]; then
- echo 'Keycloak database missing after pristine Postgres init; create only in diagnostic database'
- "${c[@]}" exec -T postgres createdb -U stoa -O stoa keycloak
-else
- echo 'Keycloak database present after pristine Postgres init'
+ echo 'Keycloak database missing after pristine Postgres init; no manual creation'
+ exit 1
 fi
+echo 'Keycloak database present after pristine Postgres init, no manual creation'
 echo "Starting full demo on native AMD64 with diagnostic prerequisites" 
 start=$(date +%s)
 set +e
@@ -105,6 +104,24 @@ for svc in stoa-gateway stoa-gateway-link stoa-gateway-connect; do
 done
 ready=$(curl -sS --max-time 7 -o "$out/ready" -w '%{http_code}' http://127.0.0.1:18080/ready 2>/dev/null || true)
 echo "Gateway readiness HTTP ${ready:-unreachable}"
+"${c[@]}" logs --no-color --tail 800 stoa-gateway > "$out/gateway-redacted-input" 2>&1 || true
+python3 - "$out/gateway-redacted-input" <<'PYREASON'
+import re,sys
+from pathlib import Path
+lines=[l for l in Path(sys.argv[1]).read_text(errors='replace').splitlines() if 'Tool policy unavailable; not ready' in l]
+reasons=set()
+for l in lines:
+ for m in re.finditer(r'reason["\]*\s*[:=]\s*["\]*([a-z][a-z0-9_]{2,64})',l):
+  reasons.add(m.group(1))
+print('Gateway structured policy reasons:', ', '.join(sorted(reasons)) or 'not captured')
+PYREASON
+"${c[@]}" logs --no-color --tail 200 traffic-seeder > "$out/seeder-input" 2>&1 || true
+python3 - "$out/seeder-input" <<'PYSEED'
+from pathlib import Path
+import sys
+s=Path(sys.argv[1]).read_text(errors='replace')
+print('Seeder OAuth2 client-grant failure (control-plane-ui):', 'OAuth2 CC token fetch failed for control-plane-ui' in s)
+PYSEED
 if [[ $ready == 503 ]] && grep -iq 'tool policy unavailable' "$out/ready"; then echo 'Gateway readiness reason: tool policy unavailable'; fi
 if (( rc != 0 )); then
   grep -Ei 'unhealthy|failed to start|manifest unknown|no matching manifest|not enough' "$out/full.log" | tail -10 | cut -c1-250 || true
