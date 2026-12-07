@@ -1,0 +1,31 @@
+{{- if default false .Values.controlPlaneApi.serviceMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: stoa-control-plane-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: stoa-control-plane-api
+    app.kubernetes.io/component: backend
+    {{- include "stoa-platform.labels" . | nindent 4 }}
+    prometheus: kube-prometheus-stack
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app: stoa-control-plane-api
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.controlPlaneApi.serviceMonitor.interval | default "15s" }}
+      scrapeTimeout: {{ .Values.controlPlaneApi.serviceMonitor.scrapeTimeout | default "10s" }}
+      metricRelabelings:
+        - targetLabel: cluster
+          replacement: {{ include "stoa-platform.clusterName" (dict "root" $ "value" .Values.controlPlaneApi.clusterName) }}
+        - targetLabel: environment
+          replacement: {{ include "stoa-platform.environment" (dict "root" $ "value" .Values.controlPlaneApi.environment) }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+{{- end }}

@@ -1,0 +1,167 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: Inter, system-ui, Avenir, Helvetica, Arial, sans-serif;
+  line-height: 1.5;
+  font-weight: 400;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+}
+
+/* Custom scrollbar */
+:root {
+  --scrollbar-track: #f1f5f9;
+  --scrollbar-thumb: #cbd5e1;
+  --scrollbar-thumb-hover: #94a3b8;
+}
+
+.dark {
+  --scrollbar-track: #262626;
+  --scrollbar-thumb: #525252;
+  --scrollbar-thumb-hover: #737373;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+/* Accessibility: Focus visible styles (CAB-327) */
+@layer base {
+  /* Ensure focus-visible ring is visible on all interactive elements */
+  :root {
+    --stoa-focus: #047857;
+  }
+  .dark {
+    --stoa-focus: #6ee7b7;
+  }
+  :focus-visible {
+    outline: 2px solid var(--stoa-focus);
+    outline-offset: 2px;
+  }
+
+  /* Remove default focus outline when using mouse */
+  :focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  /* High contrast focus for buttons and links */
+  a:focus-visible,
+  button:focus-visible,
+  [role='button']:focus-visible {
+    outline: 2px solid var(--stoa-focus);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+
+  /* Skip link styles are already in SkipLink component */
+}
+
+/* Utility classes for portal */
+@layer utilities {
+  .text-balance {
+    text-wrap: balance;
+  }
+}
+
+/* STOA Loader — animated loading indicator */
+.stoa-loader-breathe {
+  animation: stoa-breathe 2.5s ease-in-out infinite;
+}
+.stoa-loader-glow {
+  animation: stoa-glow 2.5s ease-in-out infinite;
+}
+.stoa-loader-ring {
+  animation: stoa-ring 2.5s linear infinite;
+  transform-origin: 16px 16px;
+}
+.stoa-loader-dot-1 {
+  animation: stoa-dot 1.6s ease-in-out 0s infinite;
+}
+.stoa-loader-dot-2 {
+  animation: stoa-dot 1.6s ease-in-out 0.2s infinite;
+}
+.stoa-loader-dot-3 {
+  animation: stoa-dot 1.6s ease-in-out 0.4s infinite;
+}
+.stoa-loader-dot-4 {
+  animation: stoa-dot 1.6s ease-in-out 0.6s infinite;
+}
+
+@keyframes stoa-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+@keyframes stoa-glow {
+  0%,
+  100% {
+    filter: drop-shadow(0 0 10px rgba(5, 150, 105, 0.2));
+  }
+  50% {
+    filter: drop-shadow(0 0 28px rgba(5, 150, 105, 0.5));
+  }
+}
+@keyframes stoa-ring {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes stoa-dot {
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Backdrops remain styled by each modal surface. */
+dialog[aria-modal='true']::backdrop {
+  background: transparent;
+}
+
+:root {
+  --stoa-text-muted: #525252;
+}
+.dark {
+  --stoa-text-muted: #a3a3a3;
+}
+
+/* Zero specificity lets each migrated surface retain its own padding and background. */
+:where(dialog[aria-modal='true']) {
+  padding: 0;
+  background: transparent;
+  color: inherit;
+}

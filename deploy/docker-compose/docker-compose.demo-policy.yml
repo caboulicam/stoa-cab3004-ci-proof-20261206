@@ -1,0 +1,177 @@
+# Copyright 2026 STOA Platform Authors
+# SPDX-License-Identifier: Apache-2.0
+# Loaded by make demo-up with STOA_CAB2997_COMPOSE_PROOF=1 only.
+# See scripts/demo/cab2997-proof/fresh-clone-compose.md.
+
+services:
+  postgres:
+    ports: !reset []
+    healthcheck:
+      # The image's initialization server only listens on a Unix socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "stoa", "-d", "stoa_platform"]
+
+  redpanda:
+    ports: !reset []
+
+  keycloak:
+    ports: !reset []
+    volumes:
+      # Compose merges volumes by target, preserving all other stock imports.
+      - ${CAB2997_WORK_DIR:?required}/stoa-realm.json:/opt/keycloak/data/import/stoa-realm.json:ro
+
+  cab2997-policy-keys:
+    # Reuse the stock Alpine image for the shell. The API image is distroless.
+    image: postgres:15-alpine@sha256:aae6554de426ae1990f1a939ff183a0299146cf7142a6f4c379c3357af9cc2d8
+    user: "0:0"
+    network_mode: none
+    tmpfs: ["/var/lib/postgresql/data"]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        test ! -e /signer/signing.pem
+        test ! -e /reader/client.pem
+        cp /input/signing.pem /signer/signing.pem
+        cp /input/reader.pem /reader/client.pem
+        chown 1000:1000 /signer /reader /signer/signing.pem /reader/client.pem
+        chmod 0600 /signer/signing.pem /reader/client.pem
+        chmod 0700 /signer /reader
+    volumes:
+      - ${CAB2997_WORK_DIR:?required}/signer/policy-signing.pem:/input/signing.pem:ro
+      - ${CAB2997_WORK_DIR:?required}/identities/cab2997-policy-reader.pem:/input/reader.pem:ro
+      - cab2997-policy-signer:/signer
+      - cab2997-policy-reader:/reader
+    restart: "no"
+
+  cab2997-policy-seed:
+    image: postgres:15-alpine@sha256:aae6554de426ae1990f1a939ff183a0299146cf7142a6f4c379c3357af9cc2d8
+    tmpfs: ["/var/lib/postgresql/data"]
+    entrypoint: ["psql", "-X", "-w", "-h", "postgres", "-U", "stoa", "-d", "stoa_platform"]
+    command: ["-v", "ON_ERROR_STOP=1", "-v", "server_id=${CAB2997_SERVER_ID:?required}", "-f", "/proof/seed.psql"]
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?required}
+    volumes:
+      - ../../scripts/demo/cab2997-proof/seed.psql:/proof/seed.psql:ro
+    networks: [stoa-network]
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  control-plane-api:
+    ports: !reset []
+    user: "1000:1000"
+    environment:
+      STOA_POLICY_SIGNING_KEY_FILE: /run/stoa-policy/signing.pem
+      STOA_POLICY_SIGNING_KID: ${CAB2997_SIGNING_KID:?required}
+      STOA_DISABLE_AUTH: "false"
+      STOA_AUDIT_DEMO_FALLBACK: "false"
+      KEYCLOAK_VERIFY_SSL: "true"
+      BASE_DOMAIN: localhost
+      GIT_PROVIDER: gitlab
+      GITLAB_URL: http://127.0.0.1:1
+      ARGOCD_URL: http://127.0.0.1:1
+      GATEWAY_URL: http://stoa-gateway:8080
+      OPENSEARCH_HOST: http://127.0.0.1:1
+      OPENSEARCH_URL: http://127.0.0.1:1
+      OPENSEARCH_TIMEOUT: "2"
+      VAULT_ENABLED: "false"
+      CHAT_ENABLED: "false"
+      STOA_ENABLE_KAFKA_CONSUMERS: "false"
+      ENABLE_GATEWAY_HEALTH_WORKER: "false"
+      ENABLE_GATEWAY_RECONCILER: "false"
+      ENABLE_TELEMETRY_WORKER: "false"
+    volumes:
+      - cab2997-policy-signer:/run/stoa-policy:ro
+    depends_on:
+      cab2997-policy-keys:
+        condition: service_completed_successfully
+      cab2997-policy-seed:
+        condition: service_completed_successfully
+
+  control-plane-ui:
+    ports: !reset []
+
+  portal:
+    ports: !reset []
+
+  stoa-gateway:
+    image: ${STOA_GATEWAY_POLICY_IMAGE:?provide a local gateway image with the CAB-2997 Rust changes}
+    pull_policy: never
+    ports: !reset []
+    user: "1000:1000"
+    environment:
+      STOA_KEYCLOAK_CLIENT_ID: cab2997-policy-reader
+      STOA_KEYCLOAK_CLIENT_KEY_PATH: /run/stoa-policy/client.pem
+      # Transport inherits http://keycloak:8080. Keycloak checks the public token URL as aud.
+      STOA_KEYCLOAK_CLIENT_ASSERTION_AUDIENCE: http://localhost:${PORT_KEYCLOAK:?required}/realms/stoa/protocol/openid-connect/token
+      STOA_MCP_AUDIENCE: cab2997-mcp
+      STOA_POLICY_ENABLED: "true"
+      STOA_POLICY_BOOT_TENANTS: cab2997-proof
+      STOA_POLICY_TRUST_JWKS_FILE: /run/stoa-policy-trust.jwks.json
+      # Both native tools resolve to the real server. Only stoa_tools has an allow.
+      STOA_MCP_TOOL_SERVER_IDS: '{"stoa_tools":"${CAB2997_SERVER_ID:?required}","stoa_catalog":"${CAB2997_SERVER_ID:?required}"}'
+      STOA_GATEWAY_EXTERNAL_URL: http://localhost:${PORT_GATEWAY:?required}
+      STOA_AUTO_REGISTER: "false"
+      STOA_ROUTE_RELOAD_ENABLED: "false"
+      STOA_OTEL_ENABLED: "false"
+      STOA_AUDIT_SPOOL_DIR: /tmp/cab2997-audit
+      STOA_ADMIN_API_TOKEN: !reset null
+      STOA_CONTROL_PLANE_API_KEY: !reset null
+    volumes:
+      - cab2997-policy-reader:/run/stoa-policy:ro
+      - type: bind
+        source: ${CAB2997_GATEWAY_TRUST:?required}
+        target: /run/stoa-policy-trust.jwks.json
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: local
+
+  cab2997-loopback:
+    # Same stock nginx image as the demo, selected for the native ARM64 engine.
+    image: nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00
+    platform: linux/arm64
+    pull_policy: never
+    ports:
+      - "127.0.0.1:${PORT_KEYCLOAK:?required}:18080"
+      - "127.0.0.1:${PORT_API:?required}:18081"
+      - "127.0.0.1:${PORT_GATEWAY:?required}:18082"
+      - "127.0.0.1:${PORT_CONSOLE:?required}:18083"
+      - "127.0.0.1:${PORT_PORTAL:?required}:18084"
+    volumes:
+      - type: bind
+        source: ./config/nginx/cab2997-loopback.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [stoa-network, cab2997-loopback]
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      control-plane-api:
+        condition: service_healthy
+      stoa-gateway:
+        condition: service_started
+      control-plane-ui:
+        condition: service_healthy
+      portal:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18080/realms/stoa/.well-known/openid-configuration"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+networks:
+  stoa-network:
+    internal: true
+  # Docker Desktop can publish the proxy's ports via this project-local bridge.
+  cab2997-loopback:
+    driver: bridge
+
+volumes:
+  cab2997-policy-signer:
+  cab2997-policy-reader:

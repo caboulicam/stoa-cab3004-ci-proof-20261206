@@ -1,0 +1,137 @@
+# Requires Docker Compose 2.24.4 or newer for the merge tags below.
+# Copyright 2026 STOA Platform Authors
+# SPDX-License-Identifier: Apache-2.0
+# Use with -f docker-compose.yml -f docker-compose.demo.yml --profile demo.
+# Published images are pinned as tag@sha256 (literal, no interpolation).
+
+services:
+  postgres: {container_name: !reset null}
+  redpanda: {container_name: !reset null}
+  redpanda-init: {container_name: !reset null}
+  keycloak: {container_name: !reset null}
+
+  db-migrate:
+    build: !reset null
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-api@sha256:318bf9611525d066cdff92b40277a88c3e0e653f153a7e9f9e4e4374a932dfa2
+    platform: linux/amd64
+    container_name: !reset null
+  control-plane-api:
+    build: !reset null
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-api@sha256:318bf9611525d066cdff92b40277a88c3e0e653f153a7e9f9e4e4374a932dfa2
+    platform: linux/amd64
+    container_name: !reset null
+  control-plane-ui:
+    build: !reset null
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-ui@sha256:57f70a9f990afeefaf214bf92ec46c3a2f83a713cbceadfd9fe0f6ed633f110d
+    platform: linux/amd64
+    container_name: !reset null
+  portal:
+    build: !reset null
+    image: ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/portal@sha256:a543846ec16539bdbe90611182c919e8610e999fa316161f20e74aaacd5eb46e
+    platform: linux/amd64
+    container_name: !reset null
+    # Keep nginx's upstream name without imposing a global container name.
+    networks:
+      stoa-network:
+        aliases: [stoa-portal]
+    # Pass the base Compose build arguments to the published portal at startup.
+    environment:
+      VITE_BASE_DOMAIN: localhost
+      VITE_ENVIRONMENT: development
+      VITE_API_URL: http://localhost:${PORT_API:-8000}
+      VITE_KEYCLOAK_URL: http://localhost:${PORT_KEYCLOAK:-8080}
+      VITE_CONSOLE_URL: http://localhost:${PORT_CONSOLE:-3000}
+      VITE_MCP_URL: http://localhost:${PORT_GATEWAY:-8081}
+
+  stoa-gateway:
+    build: !reset null
+    depends_on:
+      # Compose must wait for one-shot topic creation to finish, not stay running.
+      redpanda-init:
+        condition: service_completed_successfully
+    image: ghcr.io/stoa-platform/stoa-gateway:0.9.50@sha256:32ad56e4579c7daa1f9b742008ac4098656bb5ef40399c3c54b48f080f0dc234
+    container_name: !reset null
+    # The published image lacks curl. Restore the healthcheck when the gateway ships its own probe.
+    healthcheck: !override
+      disable: true
+  stoa-gateway-link:
+    build: !reset null
+    image: ghcr.io/stoa-platform/stoa-gateway:0.9.50@sha256:32ad56e4579c7daa1f9b742008ac4098656bb5ef40399c3c54b48f080f0dc234
+    container_name: !reset null
+    healthcheck: !override
+      disable: true
+  link-backend: {container_name: !reset null}
+  link-proxy:
+    container_name: !reset null
+    depends_on:
+      stoa-gateway-link:
+        condition: service_started
+  stoa-gateway-connect:
+    build: !reset null
+    image: ghcr.io/stoa-platform/stoa-gateway:0.9.50@sha256:32ad56e4579c7daa1f9b742008ac4098656bb5ef40399c3c54b48f080f0dc234
+    container_name: !reset null
+    healthcheck: !override
+      disable: true
+  connect-proxy:
+    container_name: !reset null
+    depends_on:
+      stoa-gateway-connect:
+        condition: service_started
+  mock-backend:
+    container_name: !reset null
+    # Only the Gateway needs this backend; leave the host port to Prometheus.
+    ports: !reset []
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9090/ping || exit 1"]
+  echo-backend: {container_name: !reset null}
+  traffic-seeder:
+    container_name: !reset null
+    depends_on:
+      # The seeder waits for the gateway's HTTP health endpoint before using it.
+      stoa-gateway:
+        condition: service_started
+
+  nginx: {container_name: !reset null}
+  opensearch-security-init: {container_name: !reset null}
+  opensearch: {container_name: !reset null}
+  opensearch-dashboards: {container_name: !reset null}
+  opensearch-init: {container_name: !reset null}
+  prometheus: {container_name: !reset null}
+  data-prepper:
+    container_name: !reset null
+    depends_on:
+      opensearch-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # Data Prepper serves its running pipeline list, not /health.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4900/list"]
+  tempo: {container_name: !reset null}
+  grafana: {container_name: !reset null}
+  oauth2-proxy: {container_name: !reset null}
+  alertmanager:
+    container_name: !reset null
+    volumes:
+      - ./config/alertmanager/alertmanager.demo.yml:/etc/alertmanager/alertmanager.yml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9093/alertmanager/-/healthy"]
+  loki: {container_name: !reset null}
+  promtail:
+    container_name: !reset null
+    healthcheck:
+      # The pinned image has bash, but no wget or curl.
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9080;
+          printf 'GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3;
+          IFS=' ' read -r proto status rest <&3;
+          [[ "$$status" == 200 ]]
+  vault-agent: {container_name: !reset null}
+  openldap: {container_name: !reset null}
+  federation-gateway: {container_name: !reset null}
+  stoa-seeder:
+    build: !reset null
+    image: ghcr.io/stoa-platform/control-plane-api:1.17.7@sha256:6b0d5c881836775464cc2dda701b133f6352a64cee9a7fb4e9b982963c6dd2d1
+    container_name: !reset null

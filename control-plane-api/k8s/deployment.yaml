@@ -1,0 +1,138 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stoa-control-plane-api
+  namespace: stoa-system
+  labels:
+    app: stoa-control-plane-api
+    app.kubernetes.io/name: stoa-control-plane-api
+    app.kubernetes.io/component: backend
+    app.kubernetes.io/part-of: stoa-platform
+    stoa.dev/environment: prod
+    stoa.dev/managed-by: argocd
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  selector:
+    matchLabels:
+      app: stoa-control-plane-api
+  template:
+    metadata:
+      labels:
+        app: stoa-control-plane-api
+        app.kubernetes.io/name: stoa-control-plane-api
+    spec:
+      containers:
+        - name: stoa-control-plane-api
+          image: ghcr.io/stoa-platform/control-plane-api@sha256:6100c45b0416dc916d80c145509a1abd007253e6d57239dfbab0e96ea7c840f0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          env:
+            - name: LOG_TRACE_EXPORT_ENDPOINT
+              value: "http://stoa-alloy-otlp.stoa-monitoring:4317"
+            # Safe-by-default: audit trail consumer is OFF in the base manifest.
+            # Per-environment activation goes through stoa-infra Helm chart values
+            # (staging=true after smoke test; prod=true only after PR-1A5 PASS verdict).
+            - name: ENABLE_AUDIT_TRAIL_CONSUMER
+              value: "false"
+            - name: AUDIT_TRAIL_DLQ_TOPIC
+              value: "stoa.audit.trail.dlq"
+            # Shared internal keys (CAB-1863)
+            - name: CHAT_GATEWAY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: stoa-internal-keys
+                  key: chat-internal-key
+                  optional: true
+            - name: CHAT_GATEWAY_URL
+              value: "http://stoa-gateway.stoa-system.svc.cluster.local:80"
+          envFrom:
+            - configMapRef:
+                name: stoa-control-plane-api-config
+            - secretRef:
+                name: stoa-control-plane-api-secrets
+            - secretRef:
+                name: stoa-opensearch-secret
+                optional: true
+            - secretRef:
+                name: anthropic-api-key
+                optional: true
+            - configMapRef:
+                name: stoa-chat-config
+                optional: true
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          # CAB-308: K8s-standard health probes
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 30  # 5s * 30 = 150s max startup time
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 0
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 0
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            privileged: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stoa-control-plane-api
+  namespace: stoa-system
+  labels:
+    app: stoa-control-plane-api
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+  selector:
+    app: stoa-control-plane-api

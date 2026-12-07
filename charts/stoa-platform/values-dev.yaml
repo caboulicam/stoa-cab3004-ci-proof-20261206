@@ -1,0 +1,68 @@
+# Dev environment overrides
+global:
+  environment: dev
+  domain: dev.gostoa.dev
+
+replicaCount: 1
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+postgresql:
+  primary:
+    persistence:
+      size: 1Gi
+
+# Keycloak replicas — REFERENCE ONLY (managed by stoa-infra charts/keycloak/)
+keycloak:
+  replicas: 1
+
+observability:
+  prometheus:
+    retention: 1d
+  loki:
+    retention: 3d
+
+ingress:
+  tls:
+    enabled: true
+    issuer: letsencrypt-staging
+
+# STOA Gateway (Rust) — Dev overrides
+stoaGateway:
+  enabled: true
+  replicas: 1
+  mode: edge-mcp
+  keycloakUrl: "https://auth.gostoa.dev"
+  logLevel: debug
+  policies:
+    enabled: true
+  k8s:
+    enabled: true
+  kafka:
+    enabled: false
+  ingress:
+    enabled: true
+    host: mcp.dev.gostoa.dev
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-staging
+    tls:
+      - secretName: stoa-gateway-tls
+        hosts:
+          - mcp.dev.gostoa.dev
+  resources:
+    requests:
+      cpu: 50m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+# Bootstrap derives its origins from stoa.domain.
+stoa:
+  domain: dev.gostoa.dev

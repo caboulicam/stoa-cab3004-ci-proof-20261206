@@ -1,0 +1,261 @@
+# Gitleaks configuration for STOA Platform
+# Excludes false positives from documentation and example code
+
+title = "STOA Gitleaks Config"
+
+[extend]
+useDefault = true
+
+# Allow paths containing documentation and examples
+[allowlist]
+description = "Allowlist for false positives"
+
+paths = [
+  '''scripts/e2e/.*''',
+  '''.*\.example''',
+  '''tests/.*''',
+  # Docker compose main files (env var defaults for local dev only)
+  '''deploy/docker-compose/docker-compose\.yml''',
+  '''deploy/docker-compose/docker-compose\..*\.yml''',
+  '''deploy/docker-compose/init/.*''',
+  '''deploy/docker-compose/test/.*''',
+  '''deploy/docker-compose/sidecar/.*''',
+  # External Secrets manifests (references, not actual secrets)
+  '''deploy/external-secrets/.*''',
+  # VPS deployment configs and docs (IPs, default creds for local dev gateways)
+  '''deploy/vps/.*''',
+  # Demo federation configs (dev-only Keycloak client secrets)
+  '''deploy/demo-federation/.*''',
+  # Platform bootstrap configs (Helm templates with variable refs)
+  '''deploy/platform-bootstrap/.*''',
+  # Jenkins pipeline files with variable references
+  '''jenkins/.*''',
+  # UI quickstart guide with curl examples
+  '''control-plane-ui/src/components/tools/QuickStartGuide\.tsx''',
+  # Schema definitions (field names, not actual keys)
+  '''control-plane-api/src/schemas/client\.py''',
+  # AI Factory rules (examples and anti-pattern documentation, not real secrets)
+  '''\.claude/rules/.*\.md''',
+  # Onboarding wizard with curl template literals (${trialKey} interpolation, not real secrets)
+  '''portal/src/components/onboarding/steps/FirstCall\.tsx''',
+  # E2E smoke mock fixtures with fake JWT tokens (not real secrets)
+  '''e2e/smoke-mock/.*''',
+  # E2E visual regression fixtures with mock JWT tokens (not real secrets)
+  '''e2e/visual/.*''',
+  # Gateway Rust inline test fixtures (#[cfg(test)] blocks) — test RSA keys and fake JWTs
+  '''stoa-gateway/src/oauth/client_auth\.rs''',
+  '''stoa-gateway/src/oauth/proxy\.rs''',
+  # Gateway proxy module — SSRF blocklist uses IPs in test assertions
+  '''stoa-gateway/src/proxy/dynamic\.rs''',
+  # UI crypto test fixtures — forge-generated test keys (not real secrets)
+  '''control-plane-ui/src/lib/__tests__/crypto\.test\.ts''',
+  # UI component test fixtures — mock PEM keys for certificate wizard tests
+  '''control-plane-ui/src/components/__tests__/CertificateGenerationWizard\.test\.tsx''',
+  # Gateway secrets detection plugin — inline test fixtures with fake secrets
+  '''stoa-gateway/src/plugin/builtin/secrets_detection\.rs''',
+  # Vault local dev init script — env var defaults for quickstart (not real secrets)
+  '''deploy/local/vault/init-vault-local\.sh''',
+  '''deploy/local/vault/vault-init-job\.yaml''',
+  # Alembic historical migrations (IPs documented with warnings, cannot rewrite)
+  '''control-plane-api/alembic/versions/057_.*''',
+  '''control-plane-api/alembic/versions/079_.*''',
+  # OpSec scanner itself (contains detection patterns as regex literals)
+  '''scripts/opsec-scan\.sh''',
+  # Ops scripts (vault credential verification, infra fixes, VPS inventory)
+  '''scripts/ops/.*''',
+  '''scripts/verify-vault-db-credentials\.sh''',
+  '''scripts/cab-[0-9]+-infra-fix\.sh''',
+  # Demo scripts (smoke tests, live demos with dev credentials)
+  '''scripts/demo/.*''',
+  # Traffic scripts (arena benchmarks with VPS IPs)
+  '''scripts/traffic/.*''',
+  # Helm chart templates (use {{ .Values }} not real secrets)
+  '''charts/.*''',
+  # Internal documentation (curl examples with default creds, IPs, JWT examples)
+  '''docs/ibm/.*''',
+  '''docs/runbooks/.*''',
+  '''docs/guides/.*''',
+  '''docs/MCP-CLAUDEAI-INTEGRATION\.md''',
+  '''docs/PORTAL\.md''',
+  # Demo POC scripts (one-off demo with dev creds)
+  '''demo/.*''',
+  # State files (contain IP references in text, not actual secrets)
+  '''memory\.md''',
+  '''plan\.md''',
+  # Root README (historical example URLs)
+  '''README\.md''',
+]
+
+regexes = [
+  # Example API keys used in documentation (stoa_ prefix with placeholder)
+  '''stoa_[a-zA-Z]+_[a-zA-Z0-9]{8,}_example''',
+  # Generic placeholder patterns
+  '''your[_-]?api[_-]?key''',
+  '''example[_-]?key''',
+  '''test[_-]?key''',
+  '''placeholder''',
+  '''xxxxxxxx''',
+  '''REDACTED''',
+]
+
+# Specific commits to ignore (false positives and historical secrets now removed)
+commits = [
+  "c3b53982772666b3cd95ae38004dc57f14c7e977",
+  "9bfdc8d235b1ad553cb333423fa7ce57fe74d8be",
+  # Historical secrets (removed in fix/audit-k8s-secrets-in-gitops)
+  "aaeedd6b41789b2889715bf86e5cf6657d422edf",  # OpenSearch passwords + bcrypt hashes
+  "92cf56ea3f31054ce04a76571c50d32a3257264b",  # PostgreSQL password in statefulset
+  "7ebe3629d5f8efe4c242f18f31cf14925f31e5a6",  # Ansible playbook db_password
+  "9afc09b27908a971e850f5414d121c87f1c6f8cd",  # Historical postgres-statefulset password (removed)
+  "4e9b396296cc68dbff36a3f90b95014d4365bdd1",  # Historical ansible playbook db_password comment
+  "ef2e357f4fab1ec2011cb0583d8d1f78604546fa",  # Historical ansible playbook db_password comment (dup)
+  "64b5c3c76c34e746d43ff76ba6ba97ab9245b849",  # E2E deploy script curl-auth-header false positive (test key "not-a-real-key")
+  # Historical files deleted in OpSec purge — commits remain in git history
+  "7ece421e32d821291575e7068e848f66b73cc218",  # ansible/roles/webmethods/README.md default password (file deleted)
+  "b7d4d189d0c6e30cadea16eab28cf207ced38045",  # docs/ibm/webmethods-gateway-api.md curl-auth-user examples (file deleted)
+  "24565ac9cf1d3c8e704dd4c21ca69deb2482d194",  # README.md historical example URL with auth header
+  "502e1488",                                     # deploy/vps/webmethods/README.md infrastructure IPs (file deleted)
+  # memory-archive.md introduced then deleted in same branch (CLAUDE.md refacto) — financial-data = internal API cost logs (€0.05-0.12 Council S3 runs), not secrets
+  "a2c47bd775d96300db43459abcf4f0869dc1d04e",     # refactor: nuke .claude/rules/ (memory-archive.md added here)
+  # OPERATOR.md financial-data false positive on wording later rephrased
+  "98be6fcc9f7572453a8ef4c8e6515c81b5e16111",
+]
+
+# Rules to modify or disable
+[[rules]]
+id = "generic-api-key"
+description = "Generic API Key - customized for STOA"
+regex = '''(?i)["']?api[_-]?key["']?\s*[:=]\s*["']([a-zA-Z0-9_\-]{32,})["']'''
+allowlist = { regexes = [
+  '''stoa_[a-z]+_[a-zA-Z0-9]{32}''',  # Allow STOA format keys in examples
+  '''new_api_key.*example''',
+  '''api_key.*example''',
+]}
+
+# K8s Secret manifests: catch hardcoded passwords in stringData blocks
+# Captures the value after the colon — blocks real credentials, allows placeholders
+[[rules]]
+id = "k8s-secret-password"
+description = "Hardcoded password in Kubernetes Secret stringData"
+regex = '''(?i)(?:POSTGRES_PASSWORD|DB_PASSWORD|ADMIN_PASSWORD|KEYCLOAK_PASSWORD|OPENSEARCH_PASSWORD)\s*:\s*["']?([a-zA-Z0-9!@#$%^&*_\-]{8,})["']?'''
+allowlist = { regexes = [
+  '''REPLACE_''',
+  '''CHANGE_ME''',
+  '''REPLACE_ME''',
+  '''\$\{''',
+  '''<YOUR_''',
+  '''xxxxxxxx''',
+  '''REDACTED''',
+  '''placeholder''',
+  '''your[_-]''',
+  '''example''',
+], paths = [
+  '''.github/workflows/.*''',
+  '''tests/.*''',
+  '''.claude/hooks/.*''',
+  '''deploy/secrets/.*\.template''',
+  '''deploy/docker-compose/.*''',
+  '''deploy/demo-federation/.*''',
+  '''deploy/demo-tenants/.*''',
+  '''deploy/observability/.*\.sh''',
+  '''scripts/setup-.*''',
+  '''scripts/validate-.*''',
+]}
+
+# Plaintext password in YAML comments (leaks real passwords as documentation)
+[[rules]]
+id = "password-in-comment"
+description = "Plaintext password exposed in YAML/config comment"
+regex = '''#\s*[Pp]assword\s*:\s*([A-Za-z0-9!@#$%^&*_\-]{6,})'''
+allowlist = { regexes = [
+  '''stored in Infisical''',
+  '''REPLACE_''',
+  '''CHANGE_ME''',
+  '''<your''',
+  '''example''',
+  '''Set via''',
+], paths = [
+  '''.claude/hooks/.*''',
+  '''tests/.*''',
+]}
+
+# bcrypt hashes (often leaked in OpenSearch, htpasswd configs)
+[[rules]]
+id = "bcrypt-hash"
+description = "Bcrypt hash committed to repository"
+regex = '''\$2[aby]?\$[0-9]+\$[./A-Za-z0-9]{53}'''
+allowlist = { paths = [
+  '''tests/.*''',
+  '''stoa-gateway/src/.*\.rs''',  # test fixtures in #[cfg(test)]
+]}
+
+# ============================================
+# OpSec rules — infrastructure & business intelligence
+# ============================================
+
+# STOA VPS infrastructure IPs (OVH, Contabo, Hetzner ranges)
+[[rules]]
+id = "stoa-infra-ip"
+description = "Hardcoded STOA infrastructure IP address"
+regex = '''(?:51\.83\.45\.\d+|51\.195\.43\.\d+|51\.255\.201\.\d+|51\.255\.193\.\d+|51\.254\.139\.\d+|54\.36\.209\.\d+|94\.23\.107\.\d+|135\.125\.204\.\d+|164\.68\.121\.\d+|144\.91\.73\.\d+|213\.199\.45\.\d+|91\.134\.108\.\d+)'''
+allowlist = { paths = [
+  '''\.claude/rules/.*\.md''',
+  '''control-plane-api/alembic/versions/.*''',
+  # VPS deployment documentation (IPs are in deploy README files, not secrets)
+  '''deploy/vps/.*README\.md''',
+]}
+
+# Password defaults in shell scripts (:-Default pattern)
+[[rules]]
+id = "shell-password-default"
+description = "Shell variable with hardcoded password default"
+regex = '''(?i)(?:PASSWORD|SECRET|TOKEN).*:-[A-Za-z0-9!@#$%^&*_\-]{6,}'''
+allowlist = { paths = [
+  '''tests/.*''',
+  '''\.claude/rules/.*\.md''',
+  # Local dev scripts — default values for local Keycloak/gateway (not real secrets)
+  '''scripts/traffic/.*''',
+  '''scripts/demo/.*''',
+  '''deploy/local/.*''',
+], commits = [
+  # Only the commit that added GH_TOKEN:-$GITHUB_TOKEN. The next commit removed it.
+  "88a2c8c3b8e7f8dee95d8ea09e5ea68f310a8281",
+]}
+
+# Hardcoded client secrets in scripts
+[[rules]]
+id = "hardcoded-client-secret"
+description = "Hardcoded OIDC client secret"
+regex = '''(?i)client_secret[=:]["']?[a-z][\w-]{8,}["']?'''
+allowlist = { paths = [
+  '''tests/.*''',
+  '''\.claude/rules/.*\.md''',
+  '''deploy/demo-federation/keycloak/.*\.json''',
+  # Local dev scripts — dev-only client secrets for local Keycloak
+  '''scripts/traffic/.*''',
+  '''scripts/demo/.*''',
+  # API source — client_secret field references in routers/services (not hardcoded values)
+  '''control-plane-api/src/routers/.*''',
+  '''control-plane-api/src/services/.*''',
+]}
+
+# Financial data (EUR amounts, rates)
+[[rules]]
+id = "financial-data"
+description = "Financial data (EUR amounts, pricing)"
+regex = '''(?:\d+\s*€/[hj]|\d{1,3}[\s.]?\d{3}\s*€|€\s*\d{1,3}[\s.]?\d{3}|tarif.*\d+€|facturation|chiffre\s*d.affaires)'''
+allowlist = { paths = [
+  '''\.claude/rules/.*\.md''',
+  # Council review script has inline cost comments (~€0.036 per round-trip)
+  '''scripts/council-review\.sh''',
+]}
+
+# Client type disclosure (bank, insurance, etc.)
+[[rules]]
+id = "client-disclosure"
+description = "Client type or name disclosure"
+regex = '''(?i)(?:banque\s+centrale|client\s*\(.*banque|mission\s+client|prestation.*banque|mission.*banque)'''
+allowlist = { paths = [
+  '''\.claude/rules/.*\.md''',
+]}
+

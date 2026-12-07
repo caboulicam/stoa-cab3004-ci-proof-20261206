@@ -1,0 +1,48 @@
+name: CAB-2997 signed policy Compose subset (AMD64)
+on:
+  push:
+    branches: [verify-amd64-signed-policy-subset]
+permissions:
+  contents: read
+jobs:
+  isolated-proof:
+    if: github.repository == 'caboulicam/stoa-cab3004-ci-proof-20261206'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Require native x86
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          case "$(docker info --format '{{.Architecture}}')" in x86_64|amd64) ;; *) exit 1 ;; esac
+          printf 'Native AMD64 runner and Docker engine\n'
+      - name: Build patched Gateway for this runner only
+        run: |
+          set -euo pipefail
+          sed '/^ARG CACHEBUST=/a ENV CARGO_BUILD_JOBS=2' stoa-gateway/Dockerfile |
+            docker buildx build --platform linux/amd64 --load -f - --progress plain \
+              --build-arg "CACHEBUST=$GITHUB_SHA" -t cab2997-gateway:ci-local stoa-gateway
+          docker image inspect cab2997-gateway:ci-local --format '{{.Id}} {{.Os}}/{{.Architecture}}'
+      - name: Preload immutable dependencies
+        run: |
+          set -euo pipefail
+          for image in \
+            'postgres:15-alpine@sha256:aae6554de426ae1990f1a939ff183a0299146cf7142a6f4c379c3357af9cc2d8' \
+            'docker.redpanda.com/redpandadata/redpanda:v24.1.1@sha256:3387a7ac6b2307129032562bf957653de13373a2748f82de7ab588a39d50b88d' \
+            'quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3' \
+            'nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00' \
+            'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-api@sha256:318bf9611525d066cdff92b40277a88c3e0e653f153a7e9f9e4e4374a932dfa2' \
+            'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/control-plane-ui@sha256:57f70a9f990afeefaf214bf92ec46c3a2f83a713cbceadfd9fe0f6ed633f110d' \
+            'ghcr.io/caboulicam/stoa-cab3004-ci-proof-20261206/portal@sha256:a543846ec16539bdbe90611182c919e8610e999fa316161f20e74aaacd5eb46e'
+          do
+            docker pull --platform linux/amd64 "$image"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
+          done
+      - name: Verify the signed policy and negative control in the Compose subset
+        env:
+          STOA_CAB2997_COMPOSE_PROOF: '1'
+          STOA_GATEWAY_POLICY_IMAGE: cab2997-gateway:ci-local
+        run: make demo-up

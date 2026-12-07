@@ -1,0 +1,685 @@
+//! OIDC Discovery
+//!
+//! CAB-912 P2: OIDC discovery with JWKS caching for Keycloak.
+//!
+//! Features:
+//! - Automatic OIDC configuration discovery
+//! - JWKS fetching and caching (moka cache)
+//! - Key rotation support
+//! - TTL-based cache invalidation (5 minutes)
+use moka::future::Cache;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tracing::{debug, error, info, instrument, warn};
+
+// =============================================================================
+// Errors
+// =============================================================================
+
+#[derive(Debug, Error)]
+pub enum OidcError {
+    #[error("Failed to fetch OIDC configuration: {0}")]
+    ConfigFetchError(String),
+
+    #[error("Failed to fetch JWKS: {0}")]
+    JwksFetchError(String),
+
+    #[error("Key not found: {kid}")]
+    KeyNotFound { kid: String },
+
+    #[error("Invalid issuer: expected {expected}, got {actual}")]
+    InvalidIssuer { expected: String, actual: String },
+
+    #[error("HTTP error: {0}")]
+    HttpError(#[from] reqwest::Error),
+}
+
+// =============================================================================
+// OIDC Configuration
+// =============================================================================
+
+/// OIDC Discovery configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcConfig {
+    /// Issuer URL
+    pub issuer: String,
+
+    /// Authorization endpoint
+    pub authorization_endpoint: String,
+
+    /// Token endpoint
+    pub token_endpoint: String,
+
+    /// UserInfo endpoint
+    #[serde(default)]
+    pub userinfo_endpoint: Option<String>,
+
+    /// JWKS URI for public keys
+    pub jwks_uri: String,
+
+    /// End session endpoint
+    #[serde(default)]
+    pub end_session_endpoint: Option<String>,
+
+    /// Supported response types
+    #[serde(default)]
+    pub response_types_supported: Vec<String>,
+
+    /// Supported grant types
+    #[serde(default)]
+    pub grant_types_supported: Vec<String>,
+
+    /// Supported subject types
+    #[serde(default)]
+    pub subject_types_supported: Vec<String>,
+
+    /// Supported signing algorithms
+    #[serde(default)]
+    pub id_token_signing_alg_values_supported: Vec<String>,
+
+    /// Supported scopes
+    #[serde(default)]
+    pub scopes_supported: Vec<String>,
+
+    /// Supported claims
+    #[serde(default)]
+    pub claims_supported: Vec<String>,
+}
+
+// =============================================================================
+// JWKS (JSON Web Key Set)
+// =============================================================================
+
+/// JSON Web Key Set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Jwks {
+    /// List of keys
+    pub keys: Vec<Jwk>,
+}
+
+/// JSON Web Key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Jwk {
+    /// Key type (e.g., "RSA")
+    pub kty: String,
+
+    /// Key ID
+    #[serde(default)]
+    pub kid: Option<String>,
+
+    /// Algorithm (e.g., "RS256")
+    #[serde(default)]
+    pub alg: Option<String>,
+
+    /// Key use (e.g., "sig" for signature)
+    #[serde(rename = "use", default)]
+    pub key_use: Option<String>,
+
+    /// RSA modulus (for RSA keys)
+    #[serde(default)]
+    pub n: Option<String>,
+
+    /// RSA exponent (for RSA keys)
+    #[serde(default)]
+    pub e: Option<String>,
+
+    /// X.509 certificate chain
+    #[serde(default)]
+    pub x5c: Option<Vec<String>>,
+
+    /// X.509 certificate thumbprint (SHA-1)
+    #[serde(default)]
+    pub x5t: Option<String>,
+
+    /// X.509 certificate thumbprint (SHA-256)
+    #[serde(rename = "x5t#S256", default)]
+    pub x5t_s256: Option<String>,
+}
+
+impl Jwk {
+    /// Get the key ID.
+    pub fn key_id(&self) -> Option<&str> {
+        self.kid.as_deref()
+    }
+
+    /// Check if this is an RSA key.
+    pub fn is_rsa(&self) -> bool {
+        self.kty == "RSA"
+    }
+
+    /// Check if this key is used for signatures.
+    pub fn is_signature_key(&self) -> bool {
+        self.key_use.as_deref() == Some("sig") || self.key_use.is_none()
+    }
+
+    /// Convert to jsonwebtoken DecodingKey.
+    pub fn to_decoding_key(&self) -> Result<jsonwebtoken::DecodingKey, OidcError> {
+        if !self.is_rsa() {
+            return Err(OidcError::JwksFetchError(format!(
+                "Unsupported key type: {}",
+                self.kty
+            )));
+        }
+
+        let n = self
+            .n
+            .as_ref()
+            .ok_or_else(|| OidcError::JwksFetchError("Missing RSA modulus (n)".to_string()))?;
+        let e = self
+            .e
+            .as_ref()
+            .ok_or_else(|| OidcError::JwksFetchError("Missing RSA exponent (e)".to_string()))?;
+
+        jsonwebtoken::DecodingKey::from_rsa_components(n, e)
+            .map_err(|e| OidcError::JwksFetchError(format!("Invalid RSA key: {}", e)))
+    }
+}
+
+// =============================================================================
+// OIDC Provider
+// =============================================================================
+
+/// OIDC Provider configuration.
+#[derive(Debug, Clone)]
+pub struct OidcProviderConfig {
+    /// Issuer URL (e.g., https://auth.gostoa.dev/realms/stoa).
+    /// Used for JWT `iss` claim validation — must match what Keycloak puts in tokens.
+    pub issuer_url: String,
+
+    /// Expected audience (client ID)
+    pub audience: String,
+
+    /// JWKS cache TTL
+    pub jwks_cache_ttl: Duration,
+
+    /// HTTP timeout for discovery
+    pub http_timeout: Duration,
+
+    /// Internal base URL for OIDC discovery and JWKS fetches (optional).
+    /// When set, backend HTTP calls use this base URL instead of the issuer_url host.
+    /// This bypasses hairpin NAT on OVH MKS where pods cannot reach the cluster LB.
+    /// Example: "http://keycloak.stoa-system.svc.cluster.local"
+    /// JWT issuer validation still uses issuer_url (external canonical URL).
+    pub internal_base_url: Option<String>,
+}
+
+impl Default for OidcProviderConfig {
+    fn default() -> Self {
+        Self {
+            issuer_url: "https://auth.gostoa.dev/realms/stoa".to_string(),
+            audience: "stoa-mcp".to_string(),
+            jwks_cache_ttl: Duration::from_secs(300), // 5 minutes
+            http_timeout: Duration::from_secs(10),
+            internal_base_url: None,
+        }
+    }
+}
+
+/// Rewrite the scheme+host of `url` to use `base`, preserving the path.
+///
+/// Example:
+///   rewrite_base("https://auth.gostoa.dev/realms/stoa/...", "http://keycloak.stoa-system.svc.cluster.local")
+///   → "http://keycloak.stoa-system.svc.cluster.local/realms/stoa/..."
+fn rewrite_base(url: &str, base: &str) -> String {
+    let without_scheme = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let path = without_scheme
+        .find('/')
+        .map_or("", |i| &without_scheme[i..]);
+    format!("{}{}", base.trim_end_matches('/'), path)
+}
+
+/// OIDC Provider with caching.
+pub struct OidcProvider {
+    config: OidcProviderConfig,
+    client: Client,
+    oidc_config_cache: Cache<String, Arc<OidcConfig>>,
+    jwks_cache: Cache<String, Arc<Jwks>>,
+}
+
+impl OidcProvider {
+    /// Create a new OIDC provider.
+    pub fn new(config: OidcProviderConfig) -> Self {
+        let client = Client::builder()
+            .timeout(config.http_timeout)
+            .build()
+            .expect("Failed to create HTTP client");
+
+        let oidc_config_cache = Cache::builder()
+            .time_to_live(config.jwks_cache_ttl)
+            .max_capacity(10)
+            .build();
+
+        let jwks_cache = Cache::builder()
+            .time_to_live(config.jwks_cache_ttl)
+            .max_capacity(10)
+            .build();
+
+        Self {
+            config,
+            client,
+            oidc_config_cache,
+            jwks_cache,
+        }
+    }
+
+    /// Get the issuer URL.
+    pub fn issuer_url(&self) -> &str {
+        &self.config.issuer_url
+    }
+
+    /// Get the expected audience.
+    pub fn audience(&self) -> &str {
+        &self.config.audience
+    }
+
+    #[cfg(test)]
+    pub(super) async fn cache_test_jwks(&self, jwks: Jwks) {
+        self.jwks_cache
+            .insert(self.config.issuer_url.clone(), Arc::new(jwks))
+            .await;
+    }
+
+    /// Fetch OIDC configuration (with caching).
+    #[instrument(name = "auth.oidc.discovery", skip_all, fields(otel.kind = "client", cache_hit))]
+    pub async fn get_config(&self) -> Result<Arc<OidcConfig>, OidcError> {
+        let cache_key = self.config.issuer_url.clone();
+
+        // Try cache first
+        if let Some(config) = self.oidc_config_cache.get(&cache_key).await {
+            tracing::Span::current().record("cache_hit", true);
+            debug!("OIDC config cache hit");
+            return Ok(config);
+        }
+        tracing::Span::current().record("cache_hit", false);
+
+        // Fetch from discovery endpoint.
+        // Use internal URL when configured (hairpin NAT bypass on OVH MKS).
+        let fetch_base = match &self.config.internal_base_url {
+            Some(internal) => rewrite_base(&self.config.issuer_url, internal),
+            None => self.config.issuer_url.clone(),
+        };
+        let discovery_url = format!(
+            "{}/.well-known/openid-configuration",
+            fetch_base.trim_end_matches('/')
+        );
+
+        info!(url = %discovery_url, "Fetching OIDC configuration");
+
+        let response = self
+            .client
+            .get(&discovery_url)
+            .send()
+            .await
+            .map_err(|e| OidcError::ConfigFetchError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            error!(status = %status, body = %body, "Failed to fetch OIDC config");
+            return Err(OidcError::ConfigFetchError(format!(
+                "HTTP {}: {}",
+                status, body
+            )));
+        }
+
+        let config: OidcConfig = response
+            .json()
+            .await
+            .map_err(|e| OidcError::ConfigFetchError(e.to_string()))?;
+
+        // Validate issuer (scheme-agnostic: internal discovery returns http://
+        // while the canonical issuer_url uses https://)
+        let normalize = |u: &str| u.replace("https://", "").replace("http://", "");
+        if normalize(&config.issuer) != normalize(&self.config.issuer_url) {
+            warn!(
+                expected = %self.config.issuer_url,
+                actual = %config.issuer,
+                "Issuer mismatch in OIDC config"
+            );
+        }
+
+        let config = Arc::new(config);
+        self.oidc_config_cache
+            .insert(cache_key, config.clone())
+            .await;
+
+        info!("OIDC configuration cached");
+        Ok(config)
+    }
+
+    /// Fetch JWKS (with caching).
+    #[instrument(name = "auth.oidc.jwks_fetch", skip_all, fields(otel.kind = "client", cache_hit))]
+    pub async fn get_jwks(&self) -> Result<Arc<Jwks>, OidcError> {
+        // Consult issuer-scoped keys before discovery: metadata may expire first.
+        // Moka enforces the original TTL; an outage never extends key validity.
+        let cache_key = self.config.issuer_url.clone();
+        if let Some(jwks) = self.jwks_cache.get(&cache_key).await {
+            tracing::Span::current().record("cache_hit", true);
+            debug!("JWKS cache hit");
+            return Ok(jwks);
+        }
+        tracing::Span::current().record("cache_hit", false);
+
+        let oidc_config = self.get_config().await?;
+        // Rewrite JWKS URI host to internal URL when configured.
+        // The discovery doc from internal Keycloak returns the external host in jwks_uri;
+        // we must rewrite it or the fetch will hit the unreachable external LB.
+        let jwks_uri = match &self.config.internal_base_url {
+            Some(internal) => rewrite_base(&oidc_config.jwks_uri, internal),
+            None => oidc_config.jwks_uri.clone(),
+        };
+
+        info!(url = %jwks_uri, "Fetching JWKS");
+
+        let response = self
+            .client
+            .get(&jwks_uri)
+            .send()
+            .await
+            .map_err(|e| OidcError::JwksFetchError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            error!(status = %status, body = %body, "Failed to fetch JWKS");
+            return Err(OidcError::JwksFetchError(format!(
+                "HTTP {}: {}",
+                status, body
+            )));
+        }
+
+        let jwks: Jwks = response
+            .json()
+            .await
+            .map_err(|e| OidcError::JwksFetchError(e.to_string()))?;
+
+        info!(key_count = jwks.keys.len(), "JWKS fetched and cached");
+
+        let jwks = Arc::new(jwks);
+        self.jwks_cache.insert(cache_key, jwks.clone()).await;
+
+        Ok(jwks)
+    }
+
+    /// Get a specific key by ID.
+    pub async fn get_key(&self, kid: &str) -> Result<Jwk, OidcError> {
+        let jwks = self.get_jwks().await?;
+
+        jwks.keys
+            .iter()
+            .find(|k| k.kid.as_deref() == Some(kid) && k.is_signature_key())
+            .cloned()
+            .ok_or_else(|| OidcError::KeyNotFound {
+                kid: kid.to_string(),
+            })
+    }
+
+    /// Get any valid signing key (when kid is not specified).
+    pub async fn get_default_key(&self) -> Result<Jwk, OidcError> {
+        let jwks = self.get_jwks().await?;
+
+        jwks.keys
+            .iter()
+            .find(|k| k.is_rsa() && k.is_signature_key())
+            .cloned()
+            .ok_or_else(|| OidcError::JwksFetchError("No valid signing key found".to_string()))
+    }
+
+    /// Invalidate all caches (for testing or key rotation).
+    pub async fn invalidate_cache(&self) {
+        self.oidc_config_cache.invalidate_all();
+        self.jwks_cache.invalidate_all();
+        info!("OIDC caches invalidated");
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    include!("../../tests/fixtures/signing.rs");
+
+    async fn degraded_mode_fixture(
+        ttl: Duration,
+    ) -> (Arc<OidcProvider>, wiremock::MockServer, String) {
+        let server = wiremock::MockServer::start().await;
+        let provider = Arc::new(OidcProvider::new(OidcProviderConfig {
+            issuer_url: server.uri(),
+            jwks_cache_ttl: ttl,
+            http_timeout: Duration::from_secs(1),
+            ..OidcProviderConfig::default()
+        }));
+        serve_identity(&server).await;
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some("test-key".into());
+        let token = jsonwebtoken::encode(
+            &header,
+            &serde_json::json!({
+                "sub": "user", "tenant_id": "tenant-a", "iss": server.uri(),
+                "aud": "stoa-mcp", "iat": chrono::Utc::now().timestamp(),
+                "exp": chrono::Utc::now().timestamp() + 300
+            }),
+            &jsonwebtoken::EncodingKey::from_rsa_pem(TEST_PEM.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        (provider, server, token)
+    }
+
+    async fn serve_identity(server: &wiremock::MockServer) {
+        use wiremock::{matchers::path, Mock, ResponseTemplate};
+        Mock::given(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": server.uri(), "authorization_endpoint": server.uri(),
+                "token_endpoint": server.uri(), "jwks_uri": format!("{}/jwks", server.uri())
+            })))
+            .mount(server)
+            .await;
+        Mock::given(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "keys": [{"kty":"RSA", "kid":"test-key", "use":"sig", "alg":"RS256",
+                          "n":TEST_N, "e":"AQAB"}]
+            })))
+            .mount(server)
+            .await;
+    }
+
+    async fn identity_down(server: &wiremock::MockServer) {
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn regression_degraded_mode_valid_keys_survive_discovery_outage() {
+        let (provider, server, token) = degraded_mode_fixture(Duration::from_secs(300)).await;
+        let validator = super::super::jwt::JwtValidator::new(provider.clone());
+        validator
+            .validate(&token)
+            .await
+            .expect("valid signed token");
+        identity_down(&server).await;
+        // Discovery can expire before JWKS because it was fetched first.
+        provider.oidc_config_cache.invalidate_all();
+        validator
+            .validate(&token)
+            .await
+            .expect("valid signed token");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        let replacement = if signature.starts_with('A') { "B" } else { "A" };
+        let invalid = format!("{signed}.{replacement}{}", &signature[1..]);
+        assert!(matches!(
+            validator.validate(&invalid).await,
+            Err(super::super::jwt::JwtError::InvalidSignature)
+        ));
+        assert!(matches!(
+            provider.get_key("unknown").await,
+            Err(OidcError::KeyNotFound { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn regression_degraded_mode_expired_keys_deny_during_outage() {
+        let (provider, server, token) = degraded_mode_fixture(Duration::from_secs(1)).await;
+        let validator = super::super::jwt::JwtValidator::new(provider);
+        validator
+            .validate(&token)
+            .await
+            .expect("valid signed token");
+        identity_down(&server).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for _ in 0..2 {
+            assert!(matches!(
+                validator.validate(&token).await,
+                Err(super::super::jwt::JwtError::OidcError(_))
+            ));
+        }
+        assert!(!server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn regression_degraded_mode_recovers_after_provider_returns() {
+        let (provider, server, token) = degraded_mode_fixture(Duration::from_secs(1)).await;
+        let validator = super::super::jwt::JwtValidator::new(provider);
+        validator
+            .validate(&token)
+            .await
+            .expect("valid signed token");
+        identity_down(&server).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(validator.validate(&token).await.is_err());
+        server.reset().await;
+        serve_identity(&server).await;
+        validator
+            .validate(&token)
+            .await
+            .expect("valid signed token");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_jwk_is_rsa() {
+        let jwk = Jwk {
+            kty: "RSA".to_string(),
+            kid: Some("key-1".to_string()),
+            alg: Some("RS256".to_string()),
+            key_use: Some("sig".to_string()),
+            n: Some("modulus".to_string()),
+            e: Some("AQAB".to_string()),
+            x5c: None,
+            x5t: None,
+            x5t_s256: None,
+        };
+        assert!(jwk.is_rsa());
+        assert!(jwk.is_signature_key());
+    }
+
+    #[test]
+    fn test_jwk_non_signature() {
+        let jwk = Jwk {
+            kty: "RSA".to_string(),
+            kid: Some("enc-key".to_string()),
+            alg: Some("RSA-OAEP".to_string()),
+            key_use: Some("enc".to_string()),
+            n: Some("modulus".to_string()),
+            e: Some("AQAB".to_string()),
+            x5c: None,
+            x5t: None,
+            x5t_s256: None,
+        };
+        assert!(!jwk.is_signature_key());
+    }
+
+    #[test]
+    fn test_oidc_config_parse() {
+        let json = r#"{
+            "issuer": "https://auth.gostoa.dev/realms/stoa",
+            "authorization_endpoint": "https://auth.gostoa.dev/realms/stoa/protocol/openid-connect/auth",
+            "token_endpoint": "https://auth.gostoa.dev/realms/stoa/protocol/openid-connect/token",
+            "jwks_uri": "https://auth.gostoa.dev/realms/stoa/protocol/openid-connect/certs",
+            "response_types_supported": ["code", "token"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }"#;
+
+        let config: OidcConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.issuer, "https://auth.gostoa.dev/realms/stoa");
+        assert!(config
+            .id_token_signing_alg_values_supported
+            .contains(&"RS256".to_string()));
+    }
+
+    #[test]
+    fn test_jwks_parse() {
+        let json = r#"{
+            "keys": [
+                {
+                    "kty": "RSA",
+                    "kid": "key-1",
+                    "use": "sig",
+                    "alg": "RS256",
+                    "n": "sXchDaQebSXKcvLx",
+                    "e": "AQAB"
+                }
+            ]
+        }"#;
+
+        let jwks: Jwks = serde_json::from_str(json).unwrap();
+        assert_eq!(jwks.keys.len(), 1);
+        assert_eq!(jwks.keys[0].kid, Some("key-1".to_string()));
+    }
+
+    #[test]
+    fn test_provider_config_default() {
+        let config = OidcProviderConfig::default();
+        assert_eq!(config.audience, "stoa-mcp");
+        assert_eq!(config.jwks_cache_ttl, Duration::from_secs(300));
+    }
+
+    // === Regression: hairpin NAT bypass (PR #819) ===
+    // Pods on OVH MKS cannot reach the external LB IP from inside the
+    // cluster. rewrite_base() rewrites the scheme+host to an internal URL
+    // while preserving the path. Without this, /ready returns 503.
+
+    #[test]
+    fn regression_rewrite_base_preserves_path() {
+        let result = rewrite_base(
+            "https://auth.gostoa.dev/realms/stoa/.well-known/openid-configuration",
+            "http://keycloak.stoa-system.svc.cluster.local",
+        );
+        assert_eq!(
+            result,
+            "http://keycloak.stoa-system.svc.cluster.local/realms/stoa/.well-known/openid-configuration"
+        );
+    }
+
+    #[test]
+    fn regression_rewrite_base_strips_trailing_slash_from_base() {
+        let result = rewrite_base(
+            "https://auth.gostoa.dev/realms/stoa/protocol/openid-connect/certs",
+            "http://keycloak.stoa-system.svc.cluster.local/",
+        );
+        assert_eq!(
+            result,
+            "http://keycloak.stoa-system.svc.cluster.local/realms/stoa/protocol/openid-connect/certs"
+        );
+    }
+
+    #[test]
+    fn regression_rewrite_base_root_path_only() {
+        let result = rewrite_base("https://auth.gostoa.dev", "http://internal:8080");
+        assert_eq!(result, "http://internal:8080");
+    }
+}

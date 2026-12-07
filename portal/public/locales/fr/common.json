@@ -1,0 +1,51 @@
+{
+  "nav": {
+    "home": "Accueil",
+    "apiCatalog": "Catalogue API",
+    "aiTools": "Outils IA",
+    "subscriptions": "Abonnements",
+    "applications": "Applications",
+    "usage": "Utilisation",
+    "workspace": "Espace de travail",
+    "documentation": "Documentation",
+    "gateways": "Passerelles"
+  },
+  "welcome": {
+    "greeting": "Bienvenue, {{name}}",
+    "greetingDefault": "Bienvenue sur STOA",
+    "subtitle": "Votre portail developpeur pour decouvrir, souscrire et tester des APIs."
+  },
+  "common": {
+    "loading": "Chargement...",
+    "error": "Une erreur est survenue",
+    "retry": "Reessayer",
+    "save": "Enregistrer",
+    "cancel": "Annuler",
+    "delete": "Supprimer",
+    "edit": "Modifier",
+    "create": "Creer",
+    "search": "Rechercher",
+    "noResults": "Aucun resultat",
+    "viewAll": "Voir tout"
+  },
+  "a11y": {
+    "skipToMain": "Passer au contenu principal"
+  },
+  "testing": {
+    "httpMethod": "Méthode HTTP",
+    "requestPath": "Chemin de la requête",
+    "enableQueryParameter": "Activer le paramètre de requête {{index}}",
+    "queryParameterKey": "Clé du paramètre de requête {{index}}",
+    "queryParameterValue": "Valeur du paramètre de requête {{index}}",
+    "enableHeader": "Activer l'en-tête {{index}}",
+    "headerName": "Nom de l'en-tête {{index}}",
+    "headerValue": "Valeur de l'en-tête {{index}}",
+    "requestBody": "Corps de la requête (JSON)"
+  },
+  "footer": {
+    "documentation": "Documentation",
+    "support": "Support",
+    "terms": "Conditions d'utilisation",
+    "privacy": "Politique de confidentialite"
+  }
+}
