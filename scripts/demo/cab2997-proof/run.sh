@@ -166,7 +166,23 @@ if ! compose up -d --wait --wait-timeout 300 --pull never --no-build \
     else
         diagnostic='unclassified Compose error'
     fi
-    fail "$diagnostic; raw output is intentionally not printed."
+    # Report only daemon/runtime error lines from this generated test project.
+    # Drop any secret-related line, and redact generated paths and high-entropy values.
+    python3 -I - "$work/startup.log" <<'PYSAFE'
+import re,sys
+from pathlib import Path
+blocked=re.compile(r"password|secret|authorization|bearer|subjectaltname|client.assertion|token",re.I)
+allowed=re.compile(r"error response from daemon|failed to start|failed to create|OCI runtime|runc create|unknown flag|cannot start|not a directory",re.I)
+path=Path(sys.argv[1])
+for line in path.read_text(errors="replace").splitlines():
+    if not allowed.search(line) or blocked.search(line):
+        continue
+    line=re.sub(r"/tmp/cab2997-compose\.[A-Za-z0-9._/-]+", "[proof-tmp]", line)
+    line=re.sub(r"[a-zA-Z0-9_-]{24,}", "[id]", line)
+    line=re.sub(r"\[[0-9;]*[a-zA-Z]", "", line)
+    print("Daemon diagnostic:", line[:600])
+PYSAFE
+    fail "$diagnostic; unrelated and secret-related lines were suppressed."
 fi
 
 container_id() {
